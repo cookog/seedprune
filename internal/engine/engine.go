@@ -1,0 +1,333 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"strings"
+
+	"github.com/cookog/seedprune/internal/config"
+	"github.com/cookog/seedprune/internal/qbittorrent"
+)
+
+// Summary holds the result of a single execution run.
+type Summary struct {
+	TotalTorrents int
+	Removed       []ActionResult
+	Paused        []ActionResult
+	Tagged        []ActionResult
+	Notified      []ActionResult
+	Errors        []string
+	DiskSpace     *DiskSpaceInfo
+}
+
+// ActionResult describes an action taken on a torrent.
+type ActionResult struct {
+	RuleName    string
+	TorrentName string
+	TorrentHash string
+	Reason      string
+}
+
+type torrentWithHash struct {
+	qbittorrent.Torrent
+	alreadyActed bool // track if this torrent was acted on by a previous rule
+}
+
+// Engine is the main rule evaluation and action execution engine.
+type Engine struct {
+	client *qbittorrent.Client
+	cfg    *config.Config
+	dryRun bool
+	logger *log.Logger
+}
+
+// NewEngine creates a new rule engine.
+func NewEngine(client *qbittorrent.Client, cfg *config.Config, dryRun bool, logger *log.Logger) *Engine {
+	return &Engine{
+		client: client,
+		cfg:    cfg,
+		dryRun: dryRun,
+		logger: logger,
+	}
+}
+
+// Run executes one full check cycle: fetch, evaluate, act.
+func (e *Engine) Run(ctx context.Context) (*Summary, error) {
+	summary := &Summary{}
+
+	// Fetch torrents
+	torrents, err := e.client.GetTorrents("all")
+	if err != nil {
+		return nil, fmt.Errorf("fetching torrents: %w", err)
+	}
+	summary.TotalTorrents = len(torrents)
+
+	e.logger.Printf("Fetched %d torrents from qBittorrent", len(torrents))
+
+	// Wrap with hash and action tracking
+	tList := make([]torrentWithHash, 0, len(torrents))
+	for _, t := range torrents {
+		tList = append(tList, torrentWithHash{Torrent: t})
+	}
+
+	// Fetch server state (disk space)
+	serverState, err := e.client.GetServerState()
+	if err != nil {
+		e.logger.Printf("WARNING: Failed to get server state: %v", err)
+	} else {
+		summary.DiskSpace = &DiskSpaceInfo{
+			FreeBytes: serverState.FreeSpaceOnDisk,
+		}
+	}
+
+	// Evaluate each rule in order
+	for ruleIdx := range e.cfg.Rules {
+		rule := &e.cfg.Rules[ruleIdx]
+		if rule.Enabled != nil && !*rule.Enabled {
+			continue
+		}
+
+		e.logger.Printf("Evaluating rule: %s", rule.Name)
+
+		// Apply filters
+		var candidates []*torrentWithHash
+		for i := range tList {
+			if !tList[i].alreadyActed && filterMatches(rule.Filters, &tList[i].Torrent) {
+				candidates = append(candidates, &tList[i])
+			}
+		}
+		e.logger.Printf("  Rule '%s': %d torrents after filtering", rule.Name, len(candidates))
+
+		if len(candidates) == 0 {
+			continue
+		}
+
+		// Evaluate conditions
+		var matches []*torrentWithHash
+
+		if rule.Condition != nil {
+			// Check if there's a disk_space condition
+			needsDiskInfo := hasDiskSpaceCondition(rule.Condition)
+
+			for _, c := range candidates {
+				freeBytes := int64(0)
+				totalBytes := int64(0)
+				if needsDiskInfo && summary.DiskSpace != nil {
+					freeBytes = summary.DiskSpace.FreeBytes
+					totalBytes = summary.DiskSpace.TotalBytes
+				}
+
+				ok, err := evaluateCondition(rule.Condition, &c.Torrent, freeBytes, totalBytes)
+				if err != nil {
+					errStr := fmt.Sprintf("rule '%s' on '%s': %v", rule.Name, c.Name, err)
+					summary.Errors = append(summary.Errors, errStr)
+					e.logger.Printf("ERROR: %s", errStr)
+					continue
+				}
+				if ok {
+					matches = append(matches, c)
+				}
+			}
+		} else {
+			// No condition means match all filtered torrents
+			matches = candidates
+		}
+
+		// Apply disk space strategy if present
+		if strategy := rule.Strategy; strategy != "" && summary.DiskSpace != nil {
+			dc := findDiskSpaceCondition(rule.Condition)
+			if dc != nil {
+				diskInfo := summary.DiskSpace
+				if dc.Path != "" {
+					if localInfo, err := CheckDiskSpace(dc.Path); err == nil {
+						diskInfo = localInfo
+					} else {
+						e.logger.Printf("WARNING: Failed to check disk space at %s: %v", dc.Path, err)
+					}
+				}
+				if diskSpaceConditionMet(dc, diskInfo) {
+					sortTorrentsByStrategy(matches, strategy)
+				} else {
+					// Disk space condition not met, skip this rule's removal
+					e.logger.Printf("  Rule '%s': disk space condition not met, skipping", rule.Name)
+					continue
+				}
+			}
+		}
+
+		// Execute actions
+		for _, m := range matches {
+			result := ActionResult{
+				RuleName:    rule.Name,
+				TorrentName: m.Name,
+				TorrentHash: m.Hash,
+				Reason:      fmt.Sprintf("matched rule '%s'", rule.Name),
+			}
+
+			switch rule.Action.Type {
+			case "remove":
+				summary.Removed = append(summary.Removed, result)
+			case "pause":
+				summary.Paused = append(summary.Paused, result)
+			case "tag":
+				result.Reason = fmt.Sprintf("tagged with '%s' by rule '%s'", rule.Action.TagWith, rule.Name)
+				summary.Tagged = append(summary.Tagged, result)
+			case "notify_only":
+				summary.Notified = append(summary.Notified, result)
+			}
+
+			m.alreadyActed = true
+		}
+	}
+
+	// Perform actions (unless dry-run)
+	if !e.dryRun {
+		if err := e.executeActions(summary); err != nil {
+			summary.Errors = append(summary.Errors, err.Error())
+		}
+	} else {
+		e.logger.Printf("DRY RUN — no actions will be taken")
+	}
+
+	return summary, nil
+}
+
+// executeActions performs the actual API calls for each action.
+func (e *Engine) executeActions(s *Summary) error {
+	// Remove
+	if len(s.Removed) > 0 {
+		deleteData := false
+		// Find delete_data setting from the rules — use first matching rule with remove + delete_data
+		for _, rule := range e.cfg.Rules {
+			if rule.Action.Type == "remove" && rule.Action.DeleteData {
+				deleteData = true
+				break
+			}
+		}
+		hashes := extractHashes(s.Removed)
+		e.logger.Printf("Removing %d torrents (delete_data=%v)...", len(hashes), deleteData)
+		for _, h := range hashes {
+			e.logger.Printf("  %s", h)
+		}
+		if err := e.client.DeleteTorrents(hashes, deleteData); err != nil {
+			return fmt.Errorf("removing torrents: %w", err)
+		}
+	}
+
+	// Pause
+	if len(s.Paused) > 0 {
+		hashes := extractHashes(s.Paused)
+		e.logger.Printf("Pausing %d torrents...", len(hashes))
+		if err := e.client.PauseTorrents(hashes); err != nil {
+			return fmt.Errorf("pausing torrents: %w", err)
+		}
+	}
+
+	// Tag
+	if len(s.Tagged) > 0 {
+		// Group by tag value
+		tagGroups := make(map[string][]string)
+		for _, t := range s.Tagged {
+			// Extract tag from the action
+			for _, rule := range e.cfg.Rules {
+				if rule.Name == t.RuleName && rule.Action.TagWith != "" {
+					tagGroups[rule.Action.TagWith] = append(tagGroups[rule.Action.TagWith], t.TorrentHash)
+					break
+				}
+			}
+		}
+		for tag, hashes := range tagGroups {
+			e.logger.Printf("Tagging %d torrents with '%s'...", len(hashes), tag)
+			if err := e.client.AddTags(hashes, tag); err != nil {
+				return fmt.Errorf("tagging torrents: %w", err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func extractHashes(results []ActionResult) []string {
+	hashes := make([]string, len(results))
+	for i, r := range results {
+		hashes[i] = r.TorrentHash
+	}
+	return hashes
+}
+
+func hasDiskSpaceCondition(node *config.ConditionNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.DiskSpace != nil {
+		return true
+	}
+	for _, child := range node.All {
+		if hasDiskSpaceCondition(&child) {
+			return true
+		}
+	}
+	for _, child := range node.Any {
+		if hasDiskSpaceCondition(&child) {
+			return true
+		}
+	}
+	if node.Not != nil {
+		return hasDiskSpaceCondition(node.Not)
+	}
+	return false
+}
+
+func findDiskSpaceCondition(node *config.ConditionNode) *config.DiskSpaceCondition {
+	if node == nil {
+		return nil
+	}
+	if node.DiskSpace != nil {
+		return node.DiskSpace
+	}
+	for _, child := range node.All {
+		if dc := findDiskSpaceCondition(&child); dc != nil {
+			return dc
+		}
+	}
+	for _, child := range node.Any {
+		if dc := findDiskSpaceCondition(&child); dc != nil {
+			return dc
+		}
+	}
+	return nil
+}
+
+// FormatSummary returns a human-readable summary string.
+func FormatSummary(s *Summary) string {
+	var sb strings.Builder
+	sb.WriteString("=== seedprune Summary ===\n")
+	sb.WriteString(fmt.Sprintf("Total torrents checked: %d\n", s.TotalTorrents))
+	sb.WriteString(fmt.Sprintf("Removed: %d\n", len(s.Removed)))
+	sb.WriteString(fmt.Sprintf("Paused: %d\n", len(s.Paused)))
+	sb.WriteString(fmt.Sprintf("Tagged: %d\n", len(s.Tagged)))
+	sb.WriteString(fmt.Sprintf("Notify-only: %d\n", len(s.Notified)))
+	sb.WriteString(fmt.Sprintf("Errors: %d\n", len(s.Errors)))
+
+	if s.DiskSpace != nil {
+		freeGB := float64(s.DiskSpace.FreeBytes) / (1024 * 1024 * 1024)
+		sb.WriteString(fmt.Sprintf("Free disk space: %.1f GB\n", freeGB))
+	}
+
+	if len(s.Removed) > 0 {
+		sb.WriteString("\nRemoved torrents:\n")
+		for _, r := range s.Removed {
+			sb.WriteString(fmt.Sprintf("  - %s (%s)\n", r.TorrentName, r.Reason))
+		}
+	}
+
+	if len(s.Errors) > 0 {
+		sb.WriteString("\nErrors:\n")
+		for _, e := range s.Errors {
+			sb.WriteString(fmt.Sprintf("  - %s\n", e))
+		}
+	}
+
+	return sb.String()
+}
