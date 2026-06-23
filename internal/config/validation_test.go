@@ -1,0 +1,296 @@
+package config
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMapKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		m    map[string]bool
+	}{
+		{"empty", map[string]bool{}},
+		{"single", map[string]bool{"ratio": true}},
+		{"multiple", map[string]bool{"gt": true, "lt": true, "eq": true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			keys := mapKeys(tt.m)
+			assert.Len(t, keys, len(tt.m))
+			for _, k := range keys {
+				_, ok := tt.m[k]
+				assert.True(t, ok, "key %s should be in the map", k)
+			}
+		})
+	}
+}
+
+func TestApplyDefaults(t *testing.T) {
+	cfg := &Config{}
+	cfg.applyDefaults()
+
+	assert.Equal(t, 30*1_000_000_000, int(cfg.QBit.Timeout))
+	assert.Equal(t, 3, cfg.QBit.Retry)
+	assert.Equal(t, "once", cfg.Schedule.Mode)
+}
+
+func TestApplyDefaultsPreservesExisting(t *testing.T) {
+	cfg := &Config{
+		QBit:     QBitConfig{Timeout: 10_000_000_000, Retry: 5},
+		Schedule: Schedule{Mode: "daemon"},
+		Rules: []Rule{
+			{Name: "test", Action: Action{Type: "remove"}},
+			{Name: "test2", Action: Action{Type: "pause"}, Enabled: boolPtr(false)},
+		},
+	}
+	cfg.applyDefaults()
+
+	assert.Equal(t, 10*1_000_000_000, int(cfg.QBit.Timeout))
+	assert.Equal(t, 5, cfg.QBit.Retry)
+	assert.Equal(t, "daemon", cfg.Schedule.Mode)
+	require.Len(t, cfg.Rules, 2)
+	assert.True(t, *cfg.Rules[0].Enabled)
+	assert.False(t, *cfg.Rules[1].Enabled)
+}
+
+func TestValidateConfig(t *testing.T) {
+	t.Run("valid minimal config", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				URL:      "http://localhost:8080",
+				Username: "admin",
+				Password: "pass",
+			},
+			Rules: []Rule{
+				{Name: "test", Action: Action{Type: "remove"}},
+			},
+		}
+		cfg.applyDefaults()
+		assert.NoError(t, cfg.validate())
+	})
+
+	t.Run("missing URL", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				Username: "admin",
+				Password: "pass",
+			},
+			Rules: []Rule{
+				{Name: "test", Action: Action{Type: "remove"}},
+			},
+		}
+		assert.ErrorContains(t, cfg.validate(), "qbit.url is required")
+	})
+
+	t.Run("missing username without bypass", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				URL:      "http://localhost:8080",
+				Password: "pass",
+			},
+			Rules: []Rule{
+				{Name: "test", Action: Action{Type: "remove"}},
+			},
+		}
+		assert.ErrorContains(t, cfg.validate(), "qbit.username is required")
+	})
+
+	t.Run("missing password without bypass", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				URL:      "http://localhost:8080",
+				Username: "admin",
+			},
+			Rules: []Rule{
+				{Name: "test", Action: Action{Type: "remove"}},
+			},
+		}
+		assert.ErrorContains(t, cfg.validate(), "qbit.password is required")
+	})
+
+	t.Run("bypass auth skips credential check", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				URL:        "http://localhost:8080",
+				BypassAuth: true,
+			},
+			Rules: []Rule{
+				{Name: "test", Action: Action{Type: "remove"}},
+			},
+		}
+		cfg.applyDefaults()
+		assert.NoError(t, cfg.validate())
+	})
+
+	t.Run("invalid schedule mode", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				URL:      "http://localhost:8080",
+				Username: "admin",
+				Password: "pass",
+			},
+			Schedule: Schedule{Mode: "cron"},
+			Rules: []Rule{
+				{Name: "test", Action: Action{Type: "remove"}},
+			},
+		}
+		assert.ErrorContains(t, cfg.validate(), "schedule.mode must be 'once' or 'daemon'")
+	})
+
+	t.Run("daemon mode requires interval", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				URL:      "http://localhost:8080",
+				Username: "admin",
+				Password: "pass",
+			},
+			Schedule: Schedule{Mode: "daemon"},
+			Rules: []Rule{
+				{Name: "test", Action: Action{Type: "remove"}},
+			},
+		}
+		assert.ErrorContains(t, cfg.validate(), "schedule.interval is required for daemon mode")
+	})
+
+	t.Run("no rules", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				URL:      "http://localhost:8080",
+				Username: "admin",
+				Password: "pass",
+			},
+		}
+		cfg.applyDefaults()
+		assert.ErrorContains(t, cfg.validate(), "at least one rule is required")
+	})
+
+	t.Run("rule missing name", func(t *testing.T) {
+		cfg := &Config{
+			QBit: QBitConfig{
+				URL:      "http://localhost:8080",
+				Username: "admin",
+				Password: "pass",
+			},
+			Rules: []Rule{
+				{Action: Action{Type: "remove"}},
+			},
+		}
+		cfg.applyDefaults()
+		assert.ErrorContains(t, cfg.validate(), "rule[0]: name is required")
+	})
+}
+
+func TestValidateAction(t *testing.T) {
+	tests := []struct {
+		name      string
+		action    Action
+		expectErr string
+	}{
+		{"valid remove", Action{Type: "remove"}, ""},
+		{"valid pause", Action{Type: "pause"}, ""},
+		{"valid tag", Action{Type: "tag", TagWith: "foo"}, ""},
+		{"valid notify_only", Action{Type: "notify_only"}, ""},
+		{"invalid type", Action{Type: "delete"}, "action.type must be one of"},
+		{"tag without tag_with", Action{Type: "tag"}, "tag_with is required when action.type is 'tag'"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateAction(tt.action, 0)
+			if tt.expectErr == "" {
+				assert.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.expectErr)
+			}
+		})
+	}
+}
+
+func TestValidateConditionNode(t *testing.T) {
+	t.Run("valid leaf", func(t *testing.T) {
+		n := &ConditionNode{Field: "ratio", Op: "lt", Value: float64(1.0)}
+		assert.NoError(t, validateConditionNode(n, "test"))
+	})
+
+	t.Run("valid disk_space", func(t *testing.T) {
+		n := &ConditionNode{DiskSpace: &DiskSpaceCondition{MinFreeGB: int64Ptr(10)}}
+		assert.NoError(t, validateConditionNode(n, "test"))
+	})
+
+	t.Run("valid AND", func(t *testing.T) {
+		n := &ConditionNode{
+			All: []ConditionNode{
+				{Field: "ratio", Op: "lt", Value: float64(1.0)},
+				{Field: "size_gb", Op: "gt", Value: float64(5)},
+			},
+		}
+		assert.NoError(t, validateConditionNode(n, "test"))
+	})
+
+	t.Run("valid OR", func(t *testing.T) {
+		n := &ConditionNode{
+			Any: []ConditionNode{
+				{Field: "ratio", Op: "lt", Value: float64(1.0)},
+			},
+		}
+		assert.NoError(t, validateConditionNode(n, "test"))
+	})
+
+	t.Run("valid NOT", func(t *testing.T) {
+		n := &ConditionNode{
+			Not: &ConditionNode{Field: "ratio", Op: "lt", Value: float64(1.0)},
+		}
+		assert.NoError(t, validateConditionNode(n, "test"))
+	})
+
+	t.Run("empty node", func(t *testing.T) {
+		n := &ConditionNode{}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "must have at least one")
+	})
+
+	t.Run("mixed logic and leaf", func(t *testing.T) {
+		n := &ConditionNode{
+			All:   []ConditionNode{{Field: "ratio", Op: "lt", Value: float64(1.0)}},
+			Field: "ratio", Op: "lt", Value: float64(1.0),
+		}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "must not combine")
+	})
+
+	t.Run("unknown field", func(t *testing.T) {
+		n := &ConditionNode{Field: "bogus", Op: "gt", Value: float64(1)}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "unknown field 'bogus'")
+	})
+
+	t.Run("missing op", func(t *testing.T) {
+		n := &ConditionNode{Field: "ratio", Value: float64(1.0)}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "op is required")
+	})
+
+	t.Run("unknown op", func(t *testing.T) {
+		n := &ConditionNode{Field: "ratio", Op: "bogus", Value: float64(1.0)}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "unknown operator 'bogus'")
+	})
+
+	t.Run("recursive AND validation", func(t *testing.T) {
+		n := &ConditionNode{
+			All: []ConditionNode{
+				{Field: "bogus", Op: "gt", Value: float64(1)},
+			},
+		}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "unknown field 'bogus'")
+	})
+
+	t.Run("recursive NOT validation", func(t *testing.T) {
+		n := &ConditionNode{
+			Not: &ConditionNode{Field: "bogus", Op: "gt", Value: float64(1)},
+		}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "unknown field 'bogus'")
+	})
+}
+
+func boolPtr(b bool) *bool    { return &b }
+func int64Ptr(i int64) *int64 { return &i }

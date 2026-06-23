@@ -4,19 +4,17 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"time"
 
 	"github.com/cookog/seedprune/internal/config"
 	"github.com/cookog/seedprune/internal/qbittorrent"
 )
 
-// evaluateCondition checks whether a single condition node matches a torrent.
-// diskSpace is only relevant for DiskSpace conditions and the current free space in bytes.
-func evaluateCondition(node *config.ConditionNode, t *qbittorrent.Torrent, diskSpace int64, totalDisk int64) (bool, error) {
+// evaluateCondition uses the provided clock for time-dependent comparisons.
+func evaluateCondition(clock Clock, node *config.ConditionNode, t *qbittorrent.Torrent, diskSpace int64, totalDisk int64) (bool, error) {
 	// Logical combinators
 	if len(node.All) > 0 {
 		for _, child := range node.All {
-			ok, err := evaluateCondition(&child, t, diskSpace, totalDisk)
+			ok, err := evaluateCondition(clock, &child, t, diskSpace, totalDisk)
 			if err != nil {
 				return false, err
 			}
@@ -28,7 +26,7 @@ func evaluateCondition(node *config.ConditionNode, t *qbittorrent.Torrent, diskS
 	}
 	if len(node.Any) > 0 {
 		for _, child := range node.Any {
-			ok, err := evaluateCondition(&child, t, diskSpace, totalDisk)
+			ok, err := evaluateCondition(clock, &child, t, diskSpace, totalDisk)
 			if err != nil {
 				return false, err
 			}
@@ -39,7 +37,7 @@ func evaluateCondition(node *config.ConditionNode, t *qbittorrent.Torrent, diskS
 		return false, nil
 	}
 	if node.Not != nil {
-		ok, err := evaluateCondition(node.Not, t, diskSpace, totalDisk)
+		ok, err := evaluateCondition(clock, node.Not, t, diskSpace, totalDisk)
 		if err != nil {
 			return false, err
 		}
@@ -63,12 +61,12 @@ func evaluateCondition(node *config.ConditionNode, t *qbittorrent.Torrent, diskS
 	if node.Field == "" {
 		return false, fmt.Errorf("condition has no field set")
 	}
-	return compareField(node.Field, node.Op, node.Value, t)
+	return compareField(clock, node.Field, node.Op, node.Value, t)
 }
 
-// compareField compares a torrent field against a value using an operator.
-func compareField(field, op string, rawValue interface{}, t *qbittorrent.Torrent) (bool, error) {
-	nowUnix := time.Now().Unix()
+// compareField uses the provided clock for time-dependent comparisons.
+func compareField(clock Clock, field, op string, rawValue interface{}, t *qbittorrent.Torrent) (bool, error) {
+	nowUnix := clock.Now().Unix()
 
 	getFieldValue := func() (float64, error) {
 		switch field {

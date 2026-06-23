@@ -1,0 +1,408 @@
+package engine
+
+import (
+	"errors"
+	"log"
+	"testing"
+	"time"
+
+	"github.com/cookog/seedprune/internal/config"
+	"github.com/cookog/seedprune/internal/qbittorrent"
+	"github.com/stretchr/testify/suite"
+)
+
+// EngineRunTestSuite tests the Engine.Run() method with mock dependencies.
+type EngineRunTestSuite struct {
+	suite.Suite
+	client      *MockTorrentClient
+	diskChecker *MockDiskChecker
+	logger      *log.Logger
+}
+
+func (s *EngineRunTestSuite) SetupTest() {
+	s.client = new(MockTorrentClient)
+	s.diskChecker = new(MockDiskChecker)
+	s.logger = log.New(log.Writer(), "", 0)
+}
+
+// newEngine creates an engine with a FakeClock pinned to a fixed time.
+func (s *EngineRunTestSuite) newEngine(cfg *config.Config, dryRun bool) *Engine {
+	e := NewEngine(s.client, cfg, dryRun, s.logger)
+	e.SetClock(FakeClock{T: time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)})
+	e.SetDiskChecker(s.diskChecker)
+	return e
+}
+
+// --- Test cases ---
+
+func (s *EngineRunTestSuite) TestRun_FetchTorrentsError() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "test",
+				Action:    config.Action{Type: "remove"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1},
+			},
+		},
+	}
+
+	s.client.On("GetTorrents", "all").Return(nil, errors.New("connection refused"))
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().Error(err)
+	s.Require().Nil(summary)
+	s.Require().Contains(err.Error(), "fetching torrents")
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_EmptyTorrents() {
+	cfg := &config.Config{QBit: config.QBitConfig{URL: "http://localhost"}}
+
+	s.client.On("GetTorrents", "all").Return([]qbittorrent.Torrent{}, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Equal(0, summary.TotalTorrents)
+	s.Assert().Empty(summary.Removed)
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_ServerStateError() {
+	cfg := &config.Config{QBit: config.QBitConfig{URL: "http://localhost"}}
+
+	s.client.On("GetTorrents", "all").Return([]qbittorrent.Torrent{}, nil)
+	s.client.On("GetServerState").Return(nil, errors.New("timeout"))
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Nil(summary.DiskSpace)
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_RemoveAction() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "remove-old",
+				Action:    config.Action{Type: "remove"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1.0},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Low Ratio", Ratio: 0.5, AddedOn: now.Add(-100 * time.Hour).Unix()},
+		{Hash: "bbb", Name: "High Ratio", Ratio: 3.0, AddedOn: now.Add(-200 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("DeleteTorrents", []string{"bbb"}, false).Return(nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Equal(2, summary.TotalTorrents)
+	s.Assert().Len(summary.Removed, 1)
+	s.Assert().Equal("High Ratio", summary.Removed[0].TorrentName)
+	s.Assert().Equal("bbb", summary.Removed[0].TorrentHash)
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_PauseAction() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "pause-stalled",
+				Action:    config.Action{Type: "pause"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "lt", Value: 0.5},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Stalled", Ratio: 0.2, AddedOn: now.Add(-100 * time.Hour).Unix()},
+		{Hash: "bbb", Name: "Good", Ratio: 2.0, AddedOn: now.Add(-200 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("PauseTorrents", []string{"aaa"}).Return(nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Paused, 1)
+	s.Assert().Equal("Stalled", summary.Paused[0].TorrentName)
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_DryRunDoesNotExecute() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "remove",
+				Action:    config.Action{Type: "remove"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1.0},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "bbb", Name: "High Ratio", Ratio: 3.0, AddedOn: now.Add(-200 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	// No DeleteTorrents, PauseTorrents, or AddTags should be called
+
+	e := s.newEngine(cfg, true)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 1)
+	// The mock's AssertExpectations will fail if DeleteTorrents was unexpectedly called.
+	s.client.AssertNumberOfCalls(s.T(), "DeleteTorrents", 0)
+}
+
+func (s *EngineRunTestSuite) TestRun_NotifyOnlyAction() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "notify-bad",
+				Action:    config.Action{Type: "notify_only"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "lt", Value: 0.1},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Bad", Ratio: 0.05, AddedOn: now.Add(-100 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Notified, 1)
+	s.Assert().Len(summary.Removed, 0)
+	s.Assert().Len(summary.Paused, 0)
+	s.Assert().Len(summary.Tagged, 0)
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_TagAction() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:   "tag-old",
+				Action: config.Action{Type: "tag", TagWith: "old-torrent"},
+				Condition: &config.ConditionNode{
+					Field: "added_hours", Op: "gt", Value: float64(500),
+				},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Old Torrent", Ratio: 0.5, AddedOn: now.Add(-600 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("AddTags", []string{"aaa"}, "old-torrent").Return(nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Tagged, 1)
+	s.Assert().Equal("Old Torrent", summary.Tagged[0].TorrentName)
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_MultipleRules_AlreadyActedPreventsDoubleAction() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "rule-1",
+				Action:    config.Action{Type: "remove"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1.0},
+			},
+			{
+				Name:      "rule-2",
+				Action:    config.Action{Type: "pause"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 0.5},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Good", Ratio: 3.0, AddedOn: now.Add(-100 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("DeleteTorrents", []string{"aaa"}, false).Return(nil)
+	// No PauseTorrents should be called because the torrent was already acted on
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 1)
+	s.Assert().Len(summary.Paused, 0) // not paused because already removed
+	s.client.AssertNumberOfCalls(s.T(), "PauseTorrents", 0)
+}
+
+func (s *EngineRunTestSuite) TestRun_DeleteActionFails() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "remove",
+				Action:    config.Action{Type: "remove"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1.0},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Good", Ratio: 3.0, AddedOn: now.Add(-100 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("DeleteTorrents", []string{"aaa"}, false).Return(errors.New("api error"))
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err) // Run itself doesn't fail on action errors
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Errors, 1)
+	s.Assert().Contains(summary.Errors[0], "removing torrents")
+}
+
+func (s *EngineRunTestSuite) TestRun_RuleDisabled() {
+	disabled := false
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "disabled-rule",
+				Action:    config.Action{Type: "remove"},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1.0},
+				Enabled:   &disabled,
+			},
+		},
+	}
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Good", Ratio: 3.0, AddedOn: time.Now().Add(-100 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	// No DeleteTorrents expected
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 0)
+	s.client.AssertNumberOfCalls(s.T(), "DeleteTorrents", 0)
+}
+
+func (s *EngineRunTestSuite) TestRun_NoCondition_MatchesAll() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:   "remove-all",
+				Action: config.Action{Type: "remove"},
+			},
+		},
+	}
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "T1", Ratio: 1.0},
+		{Hash: "bbb", Name: "T2", Ratio: 2.0},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("DeleteTorrents", []string{"aaa", "bbb"}, false).Return(nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 2)
+}
+
+func (s *EngineRunTestSuite) TestRun_WithFilters() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:   "remove-movies",
+				Action: config.Action{Type: "remove"},
+				Filters: &config.RuleFilters{
+					Categories: []string{"movies"},
+				},
+			},
+		},
+	}
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Movie", Category: "movies"},
+		{Hash: "bbb", Name: "TV Show", Category: "tv"},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("DeleteTorrents", []string{"aaa"}, false).Return(nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 1)
+	s.Assert().Equal("Movie", summary.Removed[0].TorrentName)
+}
+
+func TestEngineRunTestSuite(t *testing.T) {
+	suite.Run(t, new(EngineRunTestSuite))
+}

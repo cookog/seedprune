@@ -11,14 +11,18 @@ import (
 
 // WebhookNotifier sends results to a generic webhook URL.
 type WebhookNotifier struct {
-	URL     string
-	Headers map[string]string
+	URL        string
+	Headers    map[string]string
+	httpClient HTTPDoer
 }
 
 // NewWebhookNotifier creates a new generic webhook notifier.
 func NewWebhookNotifier(url string, headers map[string]string) *WebhookNotifier {
-	return &WebhookNotifier{URL: url, Headers: headers}
+	return &WebhookNotifier{URL: url, Headers: headers, httpClient: http.DefaultClient}
 }
+
+// SetHTTPClient sets the HTTP client used for requests. Exported for test injection.
+func (w *WebhookNotifier) SetHTTPClient(c HTTPDoer) { w.httpClient = c }
 
 func (w *WebhookNotifier) Name() string { return "Webhook" }
 
@@ -49,7 +53,7 @@ func (w *WebhookNotifier) Send(summary *engine.Summary) error {
 		req.Header.Set(k, v)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := w.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("sending webhook: %w", err)
 	}

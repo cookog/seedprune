@@ -34,23 +34,41 @@ type torrentWithHash struct {
 	alreadyActed bool // track if this torrent was acted on by a previous rule
 }
 
+// Runner is the interface for executing a rule evaluation cycle.
+// Engine satisfies this interface; the scheduler depends on it for testability.
+type Runner interface {
+	Run(ctx context.Context) (*Summary, error)
+}
+
 // Engine is the main rule evaluation and action execution engine.
 type Engine struct {
-	client *qbittorrent.Client
-	cfg    *config.Config
-	dryRun bool
-	logger *log.Logger
+	client      qbittorrent.TorrentClient
+	cfg         *config.Config
+	dryRun      bool
+	logger      *log.Logger
+	clock       Clock
+	diskChecker DiskChecker
 }
 
 // NewEngine creates a new rule engine.
-func NewEngine(client *qbittorrent.Client, cfg *config.Config, dryRun bool, logger *log.Logger) *Engine {
+func NewEngine(client qbittorrent.TorrentClient, cfg *config.Config, dryRun bool, logger *log.Logger) *Engine {
 	return &Engine{
-		client: client,
-		cfg:    cfg,
-		dryRun: dryRun,
-		logger: logger,
+		client:      client,
+		cfg:         cfg,
+		dryRun:      dryRun,
+		logger:      logger,
+		clock:       RealClock{},
+		diskChecker: RealDiskChecker{},
 	}
 }
+
+// SetClock sets the clock used for time-dependent condition evaluation.
+// Exported for test injection.
+func (e *Engine) SetClock(c Clock) { e.clock = c }
+
+// SetDiskChecker sets the disk checker used for local disk space checks.
+// Exported for test injection.
+func (e *Engine) SetDiskChecker(d DiskChecker) { e.diskChecker = d }
 
 // Run executes one full check cycle: fetch, evaluate, act.
 func (e *Engine) Run(ctx context.Context) (*Summary, error) {
@@ -118,7 +136,7 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 					totalBytes = summary.DiskSpace.TotalBytes
 				}
 
-				ok, err := evaluateCondition(rule.Condition, &c.Torrent, freeBytes, totalBytes)
+				ok, err := evaluateCondition(e.clock, rule.Condition, &c.Torrent, freeBytes, totalBytes)
 				if err != nil {
 					errStr := fmt.Sprintf("rule '%s' on '%s': %v", rule.Name, c.Name, err)
 					summary.Errors = append(summary.Errors, errStr)
@@ -140,7 +158,7 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 			if dc != nil {
 				diskInfo := summary.DiskSpace
 				if dc.Path != "" {
-					if localInfo, err := CheckDiskSpace(dc.Path); err == nil {
+					if localInfo, err := e.diskChecker.CheckDiskSpace(dc.Path); err == nil {
 						diskInfo = localInfo
 					} else {
 						e.logger.Printf("WARNING: Failed to check disk space at %s: %v", dc.Path, err)

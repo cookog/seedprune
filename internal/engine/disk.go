@@ -10,13 +10,21 @@ import (
 
 // DiskSpaceInfo holds information about disk space.
 type DiskSpaceInfo struct {
-	Path      string
-	FreeBytes int64
+	Path       string
+	FreeBytes  int64
 	TotalBytes int64
 }
 
+// DiskChecker checks free disk space at a path.
+type DiskChecker interface {
+	CheckDiskSpace(path string) (*DiskSpaceInfo, error)
+}
+
+// RealDiskChecker is the production implementation using syscall.Statfs.
+type RealDiskChecker struct{}
+
 // CheckDiskSpace checks free disk space at the given path.
-func CheckDiskSpace(path string) (*DiskSpaceInfo, error) {
+func (RealDiskChecker) CheckDiskSpace(path string) (*DiskSpaceInfo, error) {
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(path, &stat); err != nil {
 		return nil, fmt.Errorf("statfs %s: %w", path, err)

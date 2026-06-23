@@ -12,14 +12,18 @@ import (
 
 // GotifyNotifier sends results via Gotify.
 type GotifyNotifier struct {
-	URL   string
-	Token string
+	URL        string
+	Token      string
+	httpClient HTTPDoer
 }
 
 // NewGotifyNotifier creates a new Gotify notifier.
 func NewGotifyNotifier(url, token string) *GotifyNotifier {
-	return &GotifyNotifier{URL: strings.TrimRight(url, "/"), Token: token}
+	return &GotifyNotifier{URL: strings.TrimRight(url, "/"), Token: token, httpClient: http.DefaultClient}
 }
+
+// SetHTTPClient sets the HTTP client used for requests. Exported for test injection.
+func (g *GotifyNotifier) SetHTTPClient(c HTTPDoer) { g.httpClient = c }
 
 func (g *GotifyNotifier) Name() string { return "Gotify" }
 
@@ -48,7 +52,7 @@ func (g *GotifyNotifier) Send(summary *engine.Summary) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := g.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("sending gotify message: %w", err)
 	}

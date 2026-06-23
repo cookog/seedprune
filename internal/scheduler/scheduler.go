@@ -15,14 +15,14 @@ import (
 
 // Scheduler manages the run loop: single-run or daemon mode.
 type Scheduler struct {
-	eng         *engine.Engine
-	cfg         *config.Config
-	notifiers   []notify.Notifier
-	logger      *log.Logger
+	eng       engine.Runner
+	cfg       *config.Config
+	notifiers []notify.Notifier
+	logger    *log.Logger
 }
 
 // New creates a new Scheduler.
-func New(eng *engine.Engine, cfg *config.Config, notifiers []notify.Notifier, logger *log.Logger) *Scheduler {
+func New(eng engine.Runner, cfg *config.Config, notifiers []notify.Notifier, logger *log.Logger) *Scheduler {
 	return &Scheduler{
 		eng:       eng,
 		cfg:       cfg,
@@ -72,12 +72,20 @@ func (s *Scheduler) runDaemon() error {
 
 	s.logger.Printf("Daemon mode: checking every %v", s.cfg.Schedule.Interval)
 
+	return s.runDaemonLoop(ctx, ticker.C, sigCh)
+}
+
+// runDaemonLoop is the inner loop of the daemon, separated for testability.
+// Tests can inject controlled tick and signal channels.
+func (s *Scheduler) runDaemonLoop(ctx context.Context, tickCh <-chan time.Time, sigCh <-chan os.Signal) error {
 	for {
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-sigCh:
 			s.logger.Println("Shutting down...")
 			return nil
-		case <-ticker.C:
+		case <-tickCh:
 			s.runAndNotify(ctx)
 		}
 	}

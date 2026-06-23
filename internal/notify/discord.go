@@ -12,12 +12,16 @@ import (
 // DiscordNotifier sends results to a Discord webhook.
 type DiscordNotifier struct {
 	WebhookURL string
+	httpClient HTTPDoer
 }
 
 // NewDiscordNotifier creates a new Discord notifier.
 func NewDiscordNotifier(webhookURL string) *DiscordNotifier {
-	return &DiscordNotifier{WebhookURL: webhookURL}
+	return &DiscordNotifier{WebhookURL: webhookURL, httpClient: http.DefaultClient}
 }
+
+// SetHTTPClient sets the HTTP client used for requests. Exported for test injection.
+func (d *DiscordNotifier) SetHTTPClient(c HTTPDoer) { d.httpClient = c }
 
 func (d *DiscordNotifier) Name() string { return "Discord" }
 
@@ -40,7 +44,13 @@ func (d *DiscordNotifier) Send(summary *engine.Summary) error {
 		return fmt.Errorf("marshaling discord payload: %w", err)
 	}
 
-	resp, err := http.Post(d.WebhookURL, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest("POST", d.WebhookURL, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("creating discord request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("sending discord message: %w", err)
 	}
