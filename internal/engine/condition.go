@@ -107,15 +107,6 @@ func compareField(clock Clock, field, op string, rawValue interface{}, t *qbitto
 		}
 	}
 
-	getStringValue := func() string {
-		switch field {
-		// String-based fields go here if we add string comparisons
-		default:
-			return ""
-		}
-	}
-	_ = getStringValue // reserved for future string fields
-
 	val, err := getFieldValue()
 	if err != nil {
 		return false, err

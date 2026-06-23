@@ -9,21 +9,18 @@ import (
 
 func TestMapKeys(t *testing.T) {
 	tests := []struct {
-		name string
-		m    map[string]bool
+		name     string
+		m        map[string]bool
+		wantKeys []string // expect deterministic sorted output
 	}{
-		{"empty", map[string]bool{}},
-		{"single", map[string]bool{"ratio": true}},
-		{"multiple", map[string]bool{"gt": true, "lt": true, "eq": true}},
+		{"empty", map[string]bool{}, []string{}},
+		{"single", map[string]bool{"ratio": true}, []string{"ratio"}},
+		{"multiple", map[string]bool{"gt": true, "lt": true, "eq": true}, []string{"eq", "gt", "lt"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			keys := mapKeys(tt.m)
-			assert.Len(t, keys, len(tt.m))
-			for _, k := range keys {
-				_, ok := tt.m[k]
-				assert.True(t, ok, "key %s should be in the map", k)
-			}
+			assert.Equal(t, tt.wantKeys, keys, "mapKeys must return sorted keys")
 		})
 	}
 }
