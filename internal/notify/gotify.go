@@ -19,7 +19,7 @@ type GotifyNotifier struct {
 
 // NewGotifyNotifier creates a new Gotify notifier.
 func NewGotifyNotifier(url, token string) *GotifyNotifier {
-	return &GotifyNotifier{URL: strings.TrimRight(url, "/"), Token: token, httpClient: http.DefaultClient}
+	return &GotifyNotifier{URL: strings.TrimRight(url, "/"), Token: token, httpClient: notifierHTTPClient()}
 }
 
 // SetHTTPClient sets the HTTP client used for requests. Exported for test injection.

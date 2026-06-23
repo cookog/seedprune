@@ -6,11 +6,39 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/cookog/seedprune/internal/engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNotifierHTTPClientTimeout(t *testing.T) {
+	c := notifierHTTPClient()
+	assert.Equal(t, 30*time.Second, c.Timeout,
+		"notifier HTTP client should have a 30s timeout to prevent hanging")
+}
+
+func TestDiscordNotifier_HasTimeoutClient(t *testing.T) {
+	d := NewDiscordNotifier("http://example.com")
+	c, ok := d.httpClient.(*http.Client)
+	require.True(t, ok, "httpClient should be an *http.Client")
+	assert.Equal(t, 30*time.Second, c.Timeout)
+}
+
+func TestGotifyNotifier_HasTimeoutClient(t *testing.T) {
+	g := NewGotifyNotifier("http://example.com", "token")
+	c, ok := g.httpClient.(*http.Client)
+	require.True(t, ok, "httpClient should be an *http.Client")
+	assert.Equal(t, 30*time.Second, c.Timeout)
+}
+
+func TestWebhookNotifier_HasTimeoutClient(t *testing.T) {
+	w := NewWebhookNotifier("http://example.com", nil)
+	c, ok := w.httpClient.(*http.Client)
+	require.True(t, ok, "httpClient should be an *http.Client")
+	assert.Equal(t, 30*time.Second, c.Timeout)
+}
 
 func TestDiscordNotifier_Name(t *testing.T) {
 	d := NewDiscordNotifier("http://example.com")

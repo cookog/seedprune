@@ -18,7 +18,7 @@ type WebhookNotifier struct {
 
 // NewWebhookNotifier creates a new generic webhook notifier.
 func NewWebhookNotifier(url string, headers map[string]string) *WebhookNotifier {
-	return &WebhookNotifier{URL: url, Headers: headers, httpClient: http.DefaultClient}
+	return &WebhookNotifier{URL: url, Headers: headers, httpClient: notifierHTTPClient()}
 }
 
 // SetHTTPClient sets the HTTP client used for requests. Exported for test injection.

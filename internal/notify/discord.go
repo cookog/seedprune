@@ -17,7 +17,7 @@ type DiscordNotifier struct {
 
 // NewDiscordNotifier creates a new Discord notifier.
 func NewDiscordNotifier(webhookURL string) *DiscordNotifier {
-	return &DiscordNotifier{WebhookURL: webhookURL, httpClient: http.DefaultClient}
+	return &DiscordNotifier{WebhookURL: webhookURL, httpClient: notifierHTTPClient()}
 }
 
 // SetHTTPClient sets the HTTP client used for requests. Exported for test injection.
