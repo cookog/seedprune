@@ -20,6 +20,10 @@ type Client struct {
 	sid        string
 	retry      int           // max additional attempts after the first
 	retryWait  time.Duration // wait between retries
+
+	// Incremental sync state for GetServerState.
+	lastRid           int          // last response ID from /sync/maindata
+	cachedServerState *ServerState // cached result when no changes since lastRid
 }
 
 // NewClient creates a new qBittorrent API client.
@@ -181,8 +185,13 @@ func (c *Client) GetTorrents(filter string) ([]Torrent, error) {
 }
 
 // GetServerState fetches global server state including free disk space.
+// Uses the /sync/maindata rid parameter for incremental sync: after the first
+// call (which returns full data), subsequent calls pass the last known rid and
+// receive only changed fields, dramatically reducing response size.
 func (c *Client) GetServerState() (*ServerState, error) {
-	resp, err := c.doWithRetry("GET", "/api/v2/sync/maindata", "", "")
+	path := fmt.Sprintf("/api/v2/sync/maindata?rid=%d", c.lastRid)
+
+	resp, err := c.doWithRetry("GET", path, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -194,12 +203,26 @@ func (c *Client) GetServerState() (*ServerState, error) {
 	}
 
 	var maindata struct {
-		ServerState ServerState `json:"server_state"`
+		RID         int          `json:"rid"`
+		FullUpdate  bool         `json:"full_update"`
+		ServerState *ServerState `json:"server_state"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&maindata); err != nil {
 		return nil, fmt.Errorf("decoding server state: %w", err)
 	}
-	return &maindata.ServerState, nil
+
+	c.lastRid = maindata.RID
+
+	// If server_state was present in the response, update the cache.
+	if maindata.ServerState != nil {
+		c.cachedServerState = maindata.ServerState
+	}
+
+	// Return cached state (updated from this response, or from a previous call).
+	if c.cachedServerState == nil {
+		return nil, fmt.Errorf("no server state available yet")
+	}
+	return c.cachedServerState, nil
 }
 
 // DeleteTorrents removes torrents by hash.
