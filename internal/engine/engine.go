@@ -30,11 +30,6 @@ type ActionResult struct {
 	DeleteData  bool // only meaningful for "remove" actions
 }
 
-type torrentWithHash struct {
-	qbittorrent.Torrent
-	alreadyActed bool // track if this torrent was acted on by a previous rule
-}
-
 // Runner is the interface for executing a rule evaluation cycle.
 // Engine satisfies this interface; the scheduler depends on it for testability.
 type Runner interface {
