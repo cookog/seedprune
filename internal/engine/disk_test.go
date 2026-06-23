@@ -97,18 +97,6 @@ func TestAvgUploadSpeed(t *testing.T) {
 	})
 }
 
-func createTorrent(size, addedOn int64, ratio, uploaded, seedingTime float64) *torrentWithHash {
-	return &torrentWithHash{
-		Torrent: qbittorrent.Torrent{
-			Size:        size,
-			AddedOn:     addedOn,
-			Ratio:       ratio,
-			Uploaded:    int64(uploaded),
-			SeedingTime: int64(seedingTime),
-		},
-	}
-}
-
 func TestSortTorrentsByStrategy(t *testing.T) {
 	torrents := []*torrentWithHash{
 		createTorrent(300, 3000, 0.5, 5000, 100),
@@ -186,5 +174,3 @@ func TestSortTorrentsByStrategy(t *testing.T) {
 		assert.Equal(t, int64(300), cp[0].Size)
 	})
 }
-
-func int64Ptr(i int64) *int64 { return &i }
