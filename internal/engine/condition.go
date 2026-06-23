@@ -44,17 +44,9 @@ func evaluateCondition(clock Clock, node *config.ConditionNode, t *qbittorrent.T
 		return !ok, nil
 	}
 
-	// Disk space condition (special: evaluated against free space, not per-torrent)
+	// Disk space condition (evaluated against free space, not per-torrent)
 	if node.DiskSpace != nil {
-		if totalDisk > 0 && node.DiskSpace.MinFreePercent != nil {
-			usedPercent := 100.0 - float64(diskSpace)/float64(totalDisk)*100.0
-			return usedPercent > (100.0 - *node.DiskSpace.MinFreePercent), nil
-		}
-		if node.DiskSpace.MinFreeGB != nil {
-			minBytes := *node.DiskSpace.MinFreeGB * 1024 * 1024 * 1024
-			return diskSpace < minBytes, nil
-		}
-		return false, nil
+		return diskSpaceConditionMet(node.DiskSpace, diskSpace, totalDisk), nil
 	}
 
 	// Leaf condition: compare a torrent field

@@ -490,7 +490,7 @@ func (s *EngineRunTestSuite) TestRun_DeleteDataDefaultsFallback() {
 	// and a rule doesn't explicitly set delete_data. After applyDefaults(),
 	// Action.DeleteData will be &true (non-nil), so the engine should honor it.
 	cfg := &config.Config{
-		QBit: config.QBitConfig{URL: "http://localhost"},
+		QBit:     config.QBitConfig{URL: "http://localhost"},
 		Defaults: config.Defaults{DeleteData: true},
 		Rules: []config.Rule{
 			{

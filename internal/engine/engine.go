@@ -165,7 +165,7 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 						e.logger.Printf("WARNING: Failed to check disk space at %s: %v", dc.Path, err)
 					}
 				}
-				if diskSpaceConditionMet(dc, diskInfo) {
+				if diskSpaceConditionMet(dc, diskInfo.FreeBytes, diskInfo.TotalBytes) {
 					sortTorrentsByStrategy(matches, strategy)
 				} else {
 					// Disk space condition not met, skip this rule's removal

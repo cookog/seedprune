@@ -39,16 +39,19 @@ func (RealDiskChecker) CheckDiskSpace(path string) (*DiskSpaceInfo, error) {
 }
 
 // diskSpaceConditionMet returns true if the disk space condition triggers.
-func diskSpaceConditionMet(dc *config.DiskSpaceCondition, info *DiskSpaceInfo) bool {
-	if dc.MinFreeGB != nil {
-		minBytes := *dc.MinFreeGB * 1024 * 1024 * 1024
-		if info.FreeBytes < minBytes {
+// This is the canonical implementation used by both the condition evaluator
+// and the strategy-trigger path. When both MinFreeGB and MinFreePercent are
+// set, the condition triggers if EITHER threshold is crossed (OR semantics).
+func diskSpaceConditionMet(dc *config.DiskSpaceCondition, freeBytes, totalBytes int64) bool {
+	if dc.MinFreePercent != nil && totalBytes > 0 {
+		freePercent := float64(freeBytes) / float64(totalBytes) * 100.0
+		if freePercent < *dc.MinFreePercent {
 			return true
 		}
 	}
-	if dc.MinFreePercent != nil && info.TotalBytes > 0 {
-		freePercent := float64(info.FreeBytes) / float64(info.TotalBytes) * 100.0
-		if freePercent < *dc.MinFreePercent {
+	if dc.MinFreeGB != nil {
+		minBytes := *dc.MinFreeGB * 1024 * 1024 * 1024
+		if freeBytes < minBytes {
 			return true
 		}
 	}

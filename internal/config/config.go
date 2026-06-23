@@ -4,11 +4,11 @@ import "time"
 
 // Config is the top-level configuration structure.
 type Config struct {
-	QBit          QBitConfig    `yaml:"qbit"`
-	Schedule      Schedule      `yaml:"schedule"`
-	Defaults      Defaults      `yaml:"defaults"`
+	QBit          QBitConfig     `yaml:"qbit"`
+	Schedule      Schedule       `yaml:"schedule"`
+	Defaults      Defaults       `yaml:"defaults"`
 	Notifications *Notifications `yaml:"notifications,omitempty"`
-	Rules         []Rule        `yaml:"rules"`
+	Rules         []Rule         `yaml:"rules"`
 }
 
 // QBitConfig holds connection details for qBittorrent.
@@ -24,8 +24,8 @@ type QBitConfig struct {
 // Schedule configures how often the tool runs.
 type Schedule struct {
 	Mode       string        `yaml:"mode"`         // "once" or "daemon"
-	Interval   time.Duration `yaml:"interval"`      // daemon mode poll interval
-	RunOnStart bool          `yaml:"run_on_start"`  // run immediately on startup
+	Interval   time.Duration `yaml:"interval"`     // daemon mode poll interval
+	RunOnStart bool          `yaml:"run_on_start"` // run immediately on startup
 }
 
 // Defaults holds global default behaviors.
@@ -83,7 +83,7 @@ type RuleFilters struct {
 
 // Action defines what to do with matching torrents.
 type Action struct {
-	Type       string `yaml:"type"`                 // "remove", "pause", "tag", "notify_only"
+	Type       string `yaml:"type"`                  // "remove", "pause", "tag", "notify_only"
 	DeleteData *bool  `yaml:"delete_data,omitempty"` // only for "remove"; nil means use defaults.delete_data
 	TagWith    string `yaml:"tag_with,omitempty"`    // only for "tag"
 }
@@ -91,18 +91,18 @@ type Action struct {
 // ConditionNode is a recursive condition tree supporting AND/OR/NOT logic.
 // Exactly one of All, Any, Not, or Field should be set.
 type ConditionNode struct {
-	All        []ConditionNode  `yaml:"all,omitempty"`         // AND — all must be true
-	Any        []ConditionNode  `yaml:"any,omitempty"`         // OR — at least one must be true
-	Not        *ConditionNode   `yaml:"not,omitempty"`         // NOT — negate the result
-	Field      string           `yaml:"field,omitempty"`       // field name for leaf condition
-	Op         string           `yaml:"op,omitempty"`          // operator: gt, gte, lt, lte, eq, neq
-	Value      interface{}      `yaml:"value,omitempty"`       // comparison value (float64, int, string)
-	DiskSpace  *DiskSpaceCondition `yaml:"disk_space,omitempty"` // disk space check (leaf only)
+	All       []ConditionNode     `yaml:"all,omitempty"`        // AND — all must be true
+	Any       []ConditionNode     `yaml:"any,omitempty"`        // OR — at least one must be true
+	Not       *ConditionNode      `yaml:"not,omitempty"`        // NOT — negate the result
+	Field     string              `yaml:"field,omitempty"`      // field name for leaf condition
+	Op        string              `yaml:"op,omitempty"`         // operator: gt, gte, lt, lte, eq, neq
+	Value     interface{}         `yaml:"value,omitempty"`      // comparison value (float64, int, string)
+	DiskSpace *DiskSpaceCondition `yaml:"disk_space,omitempty"` // disk space check (leaf only)
 }
 
 // DiskSpaceCondition triggers when free disk space falls below a threshold.
 type DiskSpaceCondition struct {
-	Path            string `yaml:"path"`              // path to check
-	MinFreeGB       *int64 `yaml:"min_free_gb,omitempty"`      // absolute minimum in GiB
-	MinFreePercent  *float64 `yaml:"min_free_percent,omitempty"` // % of total disk
+	Path           string   `yaml:"path"`                       // path to check
+	MinFreeGB      *int64   `yaml:"min_free_gb,omitempty"`      // absolute minimum in GiB
+	MinFreePercent *float64 `yaml:"min_free_percent,omitempty"` // % of total disk
 }

@@ -13,40 +13,40 @@ func TestDiskSpaceConditionMet(t *testing.T) {
 	t.Run("below min free GB", func(t *testing.T) {
 		dc := &config.DiskSpaceCondition{MinFreeGB: int64Ptr(10)}
 		info := &DiskSpaceInfo{FreeBytes: 5 * 1024 * 1024 * 1024} // 5 GB
-		assert.True(t, diskSpaceConditionMet(dc, info))
+		assert.True(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 
 	t.Run("above min free GB", func(t *testing.T) {
 		dc := &config.DiskSpaceCondition{MinFreeGB: int64Ptr(10)}
 		info := &DiskSpaceInfo{FreeBytes: 20 * 1024 * 1024 * 1024} // 20 GB
-		assert.False(t, diskSpaceConditionMet(dc, info))
+		assert.False(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 
 	t.Run("exactly at min free GB", func(t *testing.T) {
 		dc := &config.DiskSpaceCondition{MinFreeGB: int64Ptr(10)}
 		info := &DiskSpaceInfo{FreeBytes: 10 * 1024 * 1024 * 1024}
-		assert.False(t, diskSpaceConditionMet(dc, info))
+		assert.False(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 
 	t.Run("below min free percent", func(t *testing.T) {
 		pct := float64(10)
 		dc := &config.DiskSpaceCondition{MinFreePercent: &pct}
 		info := &DiskSpaceInfo{FreeBytes: 5 * 1024 * 1024 * 1024, TotalBytes: 100 * 1024 * 1024 * 1024} // 5%
-		assert.True(t, diskSpaceConditionMet(dc, info))
+		assert.True(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 
 	t.Run("above min free percent", func(t *testing.T) {
 		pct := float64(10)
 		dc := &config.DiskSpaceCondition{MinFreePercent: &pct}
 		info := &DiskSpaceInfo{FreeBytes: 20 * 1024 * 1024 * 1024, TotalBytes: 100 * 1024 * 1024 * 1024} // 20%
-		assert.False(t, diskSpaceConditionMet(dc, info))
+		assert.False(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 
 	t.Run("percent with zero total bytes", func(t *testing.T) {
 		pct := float64(10)
 		dc := &config.DiskSpaceCondition{MinFreePercent: &pct}
 		info := &DiskSpaceInfo{FreeBytes: 1000, TotalBytes: 0}
-		assert.False(t, diskSpaceConditionMet(dc, info))
+		assert.False(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 
 	t.Run("both GB and percent — percent below", func(t *testing.T) {
@@ -54,7 +54,7 @@ func TestDiskSpaceConditionMet(t *testing.T) {
 		dc := &config.DiskSpaceCondition{MinFreeGB: int64Ptr(1), MinFreePercent: &pct}
 		// Free: 5 GB out of 100 GB = 5%, GB above threshold but percent below
 		info := &DiskSpaceInfo{FreeBytes: 5 * 1024 * 1024 * 1024, TotalBytes: 100 * 1024 * 1024 * 1024}
-		assert.True(t, diskSpaceConditionMet(dc, info))
+		assert.True(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 
 	t.Run("both GB and percent — GB below", func(t *testing.T) {
@@ -63,14 +63,14 @@ func TestDiskSpaceConditionMet(t *testing.T) {
 		// Free: 5 GB out of 100 GB = 5%, GB below but percent above... wait. Let me recalc.
 		// Actually percent would also be below... let me make a case where only GB triggers
 		info := &DiskSpaceInfo{FreeBytes: 5 * 1024 * 1024 * 1024, TotalBytes: 100 * 1024 * 1024 * 1024}
-		assert.True(t, diskSpaceConditionMet(dc, info))
+		assert.True(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 
 	t.Run("neither triggered", func(t *testing.T) {
 		pct := float64(1)
 		dc := &config.DiskSpaceCondition{MinFreeGB: int64Ptr(1), MinFreePercent: &pct}
 		info := &DiskSpaceInfo{FreeBytes: 50 * 1024 * 1024 * 1024, TotalBytes: 100 * 1024 * 1024 * 1024}
-		assert.False(t, diskSpaceConditionMet(dc, info))
+		assert.False(t, diskSpaceConditionMet(dc, info.FreeBytes, info.TotalBytes))
 	})
 }
 
