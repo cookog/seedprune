@@ -45,6 +45,9 @@ func (c *Config) applyDefaults() {
 			enabled := true
 			c.Rules[i].Enabled = &enabled
 		}
+		if c.Rules[i].Action.DeleteData == nil {
+			c.Rules[i].Action.DeleteData = &c.Defaults.DeleteData
+		}
 	}
 }
 

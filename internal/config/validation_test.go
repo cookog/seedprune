@@ -56,6 +56,44 @@ func TestApplyDefaultsPreservesExisting(t *testing.T) {
 	assert.False(t, *cfg.Rules[1].Enabled)
 }
 
+func TestApplyDefaults_DeleteDataFallback(t *testing.T) {
+	t.Run("rule not set falls back to global false", func(t *testing.T) {
+		cfg := &Config{
+			Defaults: Defaults{DeleteData: false},
+			Rules:    []Rule{{Name: "test", Action: Action{Type: "remove"}}},
+		}
+		cfg.applyDefaults()
+		assert.False(t, *cfg.Rules[0].Action.DeleteData, "should fall back to defaults.DeleteData=false")
+	})
+
+	t.Run("rule not set falls back to global true", func(t *testing.T) {
+		cfg := &Config{
+			Defaults: Defaults{DeleteData: true},
+			Rules:    []Rule{{Name: "test", Action: Action{Type: "remove"}}},
+		}
+		cfg.applyDefaults()
+		assert.True(t, *cfg.Rules[0].Action.DeleteData, "should fall back to defaults.DeleteData=true")
+	})
+
+	t.Run("rule explicitly set overrides global", func(t *testing.T) {
+		cfg := &Config{
+			Defaults: Defaults{DeleteData: true},
+			Rules:    []Rule{{Name: "test", Action: Action{Type: "remove", DeleteData: boolPtr(false)}}},
+		}
+		cfg.applyDefaults()
+		assert.False(t, *cfg.Rules[0].Action.DeleteData, "explicit rule setting should override global default")
+	})
+
+	t.Run("rule explicitly set to true when global is false", func(t *testing.T) {
+		cfg := &Config{
+			Defaults: Defaults{DeleteData: false},
+			Rules:    []Rule{{Name: "test", Action: Action{Type: "remove", DeleteData: boolPtr(true)}}},
+		}
+		cfg.applyDefaults()
+		assert.True(t, *cfg.Rules[0].Action.DeleteData, "explicit rule setting should override global default")
+	})
+}
+
 func TestValidateConfig(t *testing.T) {
 	t.Run("valid minimal config", func(t *testing.T) {
 		cfg := &Config{

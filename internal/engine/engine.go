@@ -27,6 +27,7 @@ type ActionResult struct {
 	TorrentName string
 	TorrentHash string
 	Reason      string
+	DeleteData  bool // only meaningful for "remove" actions
 }
 
 type torrentWithHash struct {
@@ -185,6 +186,7 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 
 			switch rule.Action.Type {
 			case "remove":
+				result.DeleteData = deleteDataOrDefault(rule.Action.DeleteData)
 				summary.Removed = append(summary.Removed, result)
 			case "pause":
 				summary.Paused = append(summary.Paused, result)
@@ -213,23 +215,33 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 
 // executeActions performs the actual API calls for each action.
 func (e *Engine) executeActions(s *Summary) error {
-	// Remove
+	// Remove — split into two groups based on per-result DeleteData
 	if len(s.Removed) > 0 {
-		deleteData := false
-		// Find delete_data setting from the rules — use first matching rule with remove + delete_data
-		for _, rule := range e.cfg.Rules {
-			if rule.Action.Type == "remove" && rule.Action.DeleteData {
-				deleteData = true
-				break
+		var deleteYes, deleteNo []string
+		for _, r := range s.Removed {
+			if r.DeleteData {
+				deleteYes = append(deleteYes, r.TorrentHash)
+			} else {
+				deleteNo = append(deleteNo, r.TorrentHash)
 			}
 		}
-		hashes := extractHashes(s.Removed)
-		e.logger.Printf("Removing %d torrents (delete_data=%v)...", len(hashes), deleteData)
-		for _, h := range hashes {
-			e.logger.Printf("  %s", h)
-		}
-		if err := e.client.DeleteTorrents(hashes, deleteData); err != nil {
-			return fmt.Errorf("removing torrents: %w", err)
+		for _, group := range []struct {
+			hashes     []string
+			deleteData bool
+		}{
+			{deleteYes, true},
+			{deleteNo, false},
+		} {
+			if len(group.hashes) == 0 {
+				continue
+			}
+			e.logger.Printf("Removing %d torrents (delete_data=%v)...", len(group.hashes), group.deleteData)
+			for _, h := range group.hashes {
+				e.logger.Printf("  %s", h)
+			}
+			if err := e.client.DeleteTorrents(group.hashes, group.deleteData); err != nil {
+				return fmt.Errorf("removing torrents: %w", err)
+			}
 		}
 	}
 
@@ -272,6 +284,16 @@ func extractHashes(results []ActionResult) []string {
 		hashes[i] = r.TorrentHash
 	}
 	return hashes
+}
+
+// deleteDataOrDefault resolves a *bool DeleteData pointer, falling back to false if nil.
+// In production, applyDefaults() ensures this is never nil, but tests may construct
+// configs directly without calling Load().
+func deleteDataOrDefault(p *bool) bool {
+	if p == nil {
+		return false
+	}
+	return *p
 }
 
 func hasDiskSpaceCondition(node *config.ConditionNode) bool {

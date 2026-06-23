@@ -84,3 +84,6 @@ var _ qbittorrent.TorrentClient = (*MockTorrentClient)(nil)
 
 // helper to make a context quickly in tests.
 func ctx() context.Context { return context.Background() }
+
+// boolPtr returns a pointer to b, useful for constructing config literals in tests.
+func boolPtr(b bool) *bool { return &b }

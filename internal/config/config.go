@@ -84,7 +84,7 @@ type RuleFilters struct {
 // Action defines what to do with matching torrents.
 type Action struct {
 	Type       string `yaml:"type"`                 // "remove", "pause", "tag", "notify_only"
-	DeleteData bool   `yaml:"delete_data"`           // only for "remove"
+	DeleteData *bool  `yaml:"delete_data,omitempty"` // only for "remove"; nil means use defaults.delete_data
 	TagWith    string `yaml:"tag_with,omitempty"`    // only for "tag"
 }
 

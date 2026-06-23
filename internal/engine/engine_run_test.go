@@ -403,6 +403,123 @@ func (s *EngineRunTestSuite) TestRun_WithFilters() {
 	s.Assert().Equal("Movie", summary.Removed[0].TorrentName)
 }
 
+func (s *EngineRunTestSuite) TestRun_DeleteDataTrue() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "remove-with-data",
+				Action:    config.Action{Type: "remove", DeleteData: boolPtr(true)},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1.0},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Good", Ratio: 3.0, AddedOn: now.Add(-100 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("DeleteTorrents", []string{"aaa"}, true).Return(nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 1)
+	s.Assert().True(summary.Removed[0].DeleteData, "ActionResult.DeleteData should be true")
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_DeleteDataMixedPerRule() {
+	// Rule 1 removes with delete_data, rule 2 removes without.
+	// The DeleteTorrents call for rule 1's match must use true,
+	// and rule 2's match must use false.
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:      "remove-data",
+				Action:    config.Action{Type: "remove", DeleteData: boolPtr(true)},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 2.0},
+			},
+			{
+				Name:      "remove-no-data",
+				Action:    config.Action{Type: "remove", DeleteData: boolPtr(false)},
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1.0},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "High Ratio", Ratio: 5.0, AddedOn: now.Add(-100 * time.Hour).Unix()},
+		{Hash: "bbb", Name: "Medium Ratio", Ratio: 1.5, AddedOn: now.Add(-100 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	// "aaa" matches rule 1 (ratio > 2) with delete_data=true — alreadyActed prevents rule 2
+	s.client.On("DeleteTorrents", []string{"aaa"}, true).Return(nil)
+	// "bbb" only matches rule 2 (ratio > 1, but not > 2) with delete_data=false
+	s.client.On("DeleteTorrents", []string{"bbb"}, false).Return(nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 2)
+
+	// Find each result by hash and check DeleteData
+	dataByHash := map[string]bool{}
+	for _, r := range summary.Removed {
+		dataByHash[r.TorrentHash] = r.DeleteData
+	}
+	s.Assert().True(dataByHash["aaa"], "High Ratio should have DeleteData=true from rule 'remove-data'")
+	s.Assert().False(dataByHash["bbb"], "Medium Ratio should have DeleteData=false from rule 'remove-no-data'")
+
+	s.client.AssertExpectations(s.T())
+}
+
+func (s *EngineRunTestSuite) TestRun_DeleteDataDefaultsFallback() {
+	// Simulate what config.Load() produces when defaults.delete_data=true
+	// and a rule doesn't explicitly set delete_data. After applyDefaults(),
+	// Action.DeleteData will be &true (non-nil), so the engine should honor it.
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Defaults: config.Defaults{DeleteData: true},
+		Rules: []config.Rule{
+			{
+				Name:      "remove-with-global-default",
+				Action:    config.Action{Type: "remove", DeleteData: boolPtr(true)}, // simulate applyDefaults() output
+				Condition: &config.ConditionNode{Field: "ratio", Op: "gt", Value: 1.0},
+			},
+		},
+	}
+
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	torrents := []qbittorrent.Torrent{
+		{Hash: "aaa", Name: "Good", Ratio: 3.0, AddedOn: now.Add(-100 * time.Hour).Unix()},
+	}
+
+	s.client.On("GetTorrents", "all").Return(torrents, nil)
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1e12}, nil)
+	s.client.On("DeleteTorrents", []string{"aaa"}, true).Return(nil)
+
+	e := s.newEngine(cfg, false)
+	summary, err := e.Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 1)
+	s.Assert().True(summary.Removed[0].DeleteData, "ActionResult.DeleteData should be true from global default")
+	s.client.AssertExpectations(s.T())
+}
+
 func TestEngineRunTestSuite(t *testing.T) {
 	suite.Run(t, new(EngineRunTestSuite))
 }
