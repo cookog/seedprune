@@ -18,11 +18,16 @@ type Client struct {
 	bypassAuth bool
 	httpClient *http.Client
 	sid        string
+	retry      int           // max additional attempts after the first
+	retryWait  time.Duration // wait between retries
 }
 
 // NewClient creates a new qBittorrent API client.
 func NewClient(baseURL, username, password string, bypassAuth bool, timeout time.Duration, retry int) *Client {
 	baseURL = strings.TrimRight(baseURL, "/")
+	if retry < 0 {
+		retry = 0
+	}
 	return &Client{
 		baseURL:    baseURL,
 		username:   username,
@@ -31,6 +36,8 @@ func NewClient(baseURL, username, password string, bypassAuth bool, timeout time
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
+		retry:     retry,
+		retryWait: 1 * time.Second,
 	}
 }
 
@@ -105,6 +112,48 @@ func (c *Client) do(method, path string, body io.Reader, contentType string) (*h
 	return resp, nil
 }
 
+// doWithRetry is like do but retries up to c.retry additional times on
+// transient failures: network errors and HTTP 5xx status codes.
+// Non-retryable errors (4xx, request creation failures) are returned immediately.
+// bodyStr is the pre-encoded form body (empty for GET requests); it is
+// accepted as a string so a fresh io.Reader can be created on each retry.
+func (c *Client) doWithRetry(method, path, bodyStr, contentType string) (*http.Response, error) {
+	var lastErr error
+
+	for attempt := 0; attempt <= c.retry; attempt++ {
+		if attempt > 0 {
+			time.Sleep(c.retryWait)
+		}
+
+		var body io.Reader
+		if bodyStr != "" {
+			body = strings.NewReader(bodyStr)
+		}
+
+		resp, err := c.do(method, path, body, contentType)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		// Don't retry client errors (4xx) — retrying won't help.
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return resp, nil
+		}
+
+		// Server error (5xx) — retry.
+		if resp.StatusCode >= 500 {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("server error (HTTP %d)", resp.StatusCode)
+			continue
+		}
+
+		return resp, nil
+	}
+
+	return nil, fmt.Errorf("after %d retries: %w", c.retry, lastErr)
+}
+
 // GetTorrents fetches all torrents matching the filter.
 // filter can be: all, downloading, seeding, completed, paused, active, inactive, errored
 func (c *Client) GetTorrents(filter string) ([]Torrent, error) {
@@ -113,7 +162,7 @@ func (c *Client) GetTorrents(filter string) ([]Torrent, error) {
 		path += "?filter=" + url.QueryEscape(filter)
 	}
 
-	resp, err := c.do("GET", path, nil, "")
+	resp, err := c.doWithRetry("GET", path, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +182,7 @@ func (c *Client) GetTorrents(filter string) ([]Torrent, error) {
 
 // GetServerState fetches global server state including free disk space.
 func (c *Client) GetServerState() (*ServerState, error) {
-	resp, err := c.do("GET", "/api/v2/sync/maindata", nil, "")
+	resp, err := c.doWithRetry("GET", "/api/v2/sync/maindata", "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +216,8 @@ func (c *Client) DeleteTorrents(hashes []string, deleteFiles bool) error {
 		data.Set("deleteFiles", "false")
 	}
 
-	resp, err := c.do("POST", "/api/v2/torrents/delete", strings.NewReader(data.Encode()), "application/x-www-form-urlencoded")
+	bodyStr := data.Encode()
+	resp, err := c.doWithRetry("POST", "/api/v2/torrents/delete", bodyStr, "application/x-www-form-urlencoded")
 	if err != nil {
 		return fmt.Errorf("delete request: %w", err)
 	}
@@ -188,7 +238,8 @@ func (c *Client) PauseTorrents(hashes []string) error {
 	data := url.Values{}
 	data.Set("hashes", strings.Join(hashes, "|"))
 
-	resp, err := c.do("POST", "/api/v2/torrents/pause", strings.NewReader(data.Encode()), "application/x-www-form-urlencoded")
+	bodyStr := data.Encode()
+	resp, err := c.doWithRetry("POST", "/api/v2/torrents/pause", bodyStr, "application/x-www-form-urlencoded")
 	if err != nil {
 		return fmt.Errorf("pause request: %w", err)
 	}
@@ -209,7 +260,8 @@ func (c *Client) ResumeTorrents(hashes []string) error {
 	data := url.Values{}
 	data.Set("hashes", strings.Join(hashes, "|"))
 
-	resp, err := c.do("POST", "/api/v2/torrents/resume", strings.NewReader(data.Encode()), "application/x-www-form-urlencoded")
+	bodyStr := data.Encode()
+	resp, err := c.doWithRetry("POST", "/api/v2/torrents/resume", bodyStr, "application/x-www-form-urlencoded")
 	if err != nil {
 		return fmt.Errorf("resume request: %w", err)
 	}
@@ -231,7 +283,8 @@ func (c *Client) AddTags(hashes []string, tags string) error {
 	data.Set("hashes", strings.Join(hashes, "|"))
 	data.Set("tags", tags)
 
-	resp, err := c.do("POST", "/api/v2/torrents/addTags", strings.NewReader(data.Encode()), "application/x-www-form-urlencoded")
+	bodyStr := data.Encode()
+	resp, err := c.doWithRetry("POST", "/api/v2/torrents/addTags", bodyStr, "application/x-www-form-urlencoded")
 	if err != nil {
 		return fmt.Errorf("add tags request: %w", err)
 	}
