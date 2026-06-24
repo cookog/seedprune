@@ -12,13 +12,15 @@ import (
 
 // Summary holds the result of a single execution run.
 type Summary struct {
-	TotalTorrents int
-	Removed       []ActionResult
-	Paused        []ActionResult
-	Tagged        []ActionResult
-	Notified      []ActionResult
-	Errors        []string
-	DiskSpace     *DiskSpaceInfo
+	TotalTorrents  int
+	Removed        []ActionResult
+	Paused         []ActionResult
+	Tagged         []ActionResult
+	Notified       []ActionResult
+	Errors         []string
+	DiskSpace      *DiskSpaceInfo
+	ReclaimedBytes int64 // bytes reclaimed by removals this run
+	DryRun         bool
 }
 
 // ActionResult describes an action taken on a torrent.
@@ -27,7 +29,8 @@ type ActionResult struct {
 	TorrentName string
 	TorrentHash string
 	Reason      string
-	DeleteData  bool // only meaningful for "remove" actions
+	DeleteData  bool   // only meaningful for "remove" actions
+	ActionType  string // "remove", "pause", "tag", or "notify_only"
 }
 
 // Runner is the interface for executing a rule evaluation cycle.
@@ -68,7 +71,7 @@ func (e *Engine) SetDiskChecker(d DiskChecker) { e.diskChecker = d }
 
 // Run executes one full check cycle: fetch, evaluate, act.
 func (e *Engine) Run(ctx context.Context) (*Summary, error) {
-	summary := &Summary{}
+	summary := &Summary{DryRun: e.dryRun}
 
 	// Fetch torrents
 	torrents, err := e.client.GetTorrents("all")
@@ -181,14 +184,19 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 
 			switch rule.Action.Type {
 			case "remove":
+				result.ActionType = "remove"
 				result.DeleteData = deleteDataOrDefault(rule.Action.DeleteData)
 				summary.Removed = append(summary.Removed, result)
+				summary.ReclaimedBytes += m.Size
 			case "pause":
+				result.ActionType = "pause"
 				summary.Paused = append(summary.Paused, result)
 			case "tag":
+				result.ActionType = "tag"
 				result.Reason = fmt.Sprintf("tagged with '%s' by rule '%s'", rule.Action.TagWith, rule.Name)
 				summary.Tagged = append(summary.Tagged, result)
 			case "notify_only":
+				result.ActionType = "notify_only"
 				summary.Notified = append(summary.Notified, result)
 			}
 
@@ -334,35 +342,170 @@ func findDiskSpaceCondition(node *config.ConditionNode) *config.DiskSpaceConditi
 	return nil
 }
 
-// FormatSummary returns a human-readable summary string.
-func FormatSummary(s *Summary) string {
-	var sb strings.Builder
-	sb.WriteString("=== seedprune Summary ===\n")
-	sb.WriteString(fmt.Sprintf("Total torrents checked: %d\n", s.TotalTorrents))
-	sb.WriteString(fmt.Sprintf("Removed: %d\n", len(s.Removed)))
-	sb.WriteString(fmt.Sprintf("Paused: %d\n", len(s.Paused)))
-	sb.WriteString(fmt.Sprintf("Tagged: %d\n", len(s.Tagged)))
-	sb.WriteString(fmt.Sprintf("Notify-only: %d\n", len(s.Notified)))
-	sb.WriteString(fmt.Sprintf("Errors: %d\n", len(s.Errors)))
+// RuleResult groups actions by the rule that triggered them.
+type RuleResult struct {
+	Name    string
+	Actions []ActionResult
+}
 
+// GroupByRule groups all actions in the summary by rule name.
+// Rules with no actions are included as empty groups to show they were evaluated.
+// Order follows the config rule order: actions are grouped preserving the order
+// they were appended (removals first, then pauses, then tags, then notify-only).
+func (s *Summary) GroupByRule() []RuleResult {
+	seen := make(map[string]int) // rule name → index in result
+	var result []RuleResult
+
+	addAction := func(name string, a ActionResult) {
+		idx, ok := seen[name]
+		if ok {
+			result[idx].Actions = append(result[idx].Actions, a)
+		} else {
+			seen[name] = len(result)
+			result = append(result, RuleResult{Name: name, Actions: []ActionResult{a}})
+		}
+	}
+
+	for _, a := range s.Removed {
+		addAction(a.RuleName, a)
+	}
+	for _, a := range s.Paused {
+		addAction(a.RuleName, a)
+	}
+	for _, a := range s.Tagged {
+		addAction(a.RuleName, a)
+	}
+	for _, a := range s.Notified {
+		addAction(a.RuleName, a)
+	}
+
+	// Ensure empty rules without actions are NOT listed.
+	// (rules with no matches don't produce ActionResult entries.)
+
+	return result
+}
+
+// FormatSummary returns a human-readable summary string in Option C format.
+func FormatSummary(s *Summary) string {
+	reclaimedGB := float64(s.ReclaimedBytes) / (1024 * 1024 * 1024)
+
+	var sb strings.Builder
+
+	// ── Activity section ──
+	sb.WriteString("Activity\n")
+	sb.WriteString(fmt.Sprintf("  Checked: %d   Removed: %d", s.TotalTorrents, len(s.Removed)))
+	if len(s.Removed) > 0 && s.ReclaimedBytes > 0 {
+		sb.WriteString(fmt.Sprintf(" (%.1f GB)", reclaimedGB))
+	}
+	sb.WriteString(fmt.Sprintf("   Paused: %d\n", len(s.Paused)))
+	sb.WriteString(fmt.Sprintf("  Tagged: %d   Notify: %d   Errors: %d\n", len(s.Tagged), len(s.Notified), len(s.Errors)))
+
+	// ── Disk section ──
+	sb.WriteString("\nDisk\n")
 	if s.DiskSpace != nil {
 		freeGB := float64(s.DiskSpace.FreeBytes) / (1024 * 1024 * 1024)
-		sb.WriteString(fmt.Sprintf("Free disk space: %.1f GB\n", freeGB))
+		sb.WriteString(fmt.Sprintf("  Free: %.1f GB", freeGB))
+		if len(s.Removed) > 0 && s.ReclaimedBytes > 0 {
+			sb.WriteString(fmt.Sprintf("   Reclaimed: %.1f GB", reclaimedGB))
+		}
+		sb.WriteString("\n")
+	} else {
+		sb.WriteString("  (unavailable)\n")
 	}
 
-	if len(s.Removed) > 0 {
-		sb.WriteString("\nRemoved torrents:\n")
-		for _, r := range s.Removed {
-			sb.WriteString(fmt.Sprintf("  - %s (%s)\n", r.TorrentName, r.Reason))
+	// ── Rules section ──
+	rules := s.GroupByRule()
+	if len(rules) > 0 {
+		sb.WriteString("\nRules\n")
+		for _, r := range rules {
+			statusIcon := RuleStatusIcon(r.Actions)
+			actionType := DominantActionType(r.Actions)
+			sb.WriteString(fmt.Sprintf("%s %s — %s %d\n", statusIcon, r.Name, actionType, len(r.Actions)))
+			for _, a := range r.Actions {
+				line := fmt.Sprintf("  • %s", a.TorrentName)
+				sb.WriteString(truncateLine(line, 60) + "\n")
+			}
 		}
 	}
 
+	// ── Errors section ──
 	if len(s.Errors) > 0 {
-		sb.WriteString("\nErrors:\n")
+		sb.WriteString("\nErrors\n")
 		for _, e := range s.Errors {
-			sb.WriteString(fmt.Sprintf("  - %s\n", e))
+			sb.WriteString(fmt.Sprintf("  • %s\n", e))
 		}
+	}
+
+	// ── Footer ──
+	if s.DryRun {
+		sb.WriteString("\nDry run — no changes made\n")
 	}
 
 	return sb.String()
+}
+
+// truncateLine truncates s to maxLen characters, appending "..." if it exceeded the limit.
+func truncateLine(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-3] + "..."
+}
+
+// RuleStatusIcon returns an icon representing the actions in a rule result.
+func RuleStatusIcon(actions []ActionResult) string {
+	if len(actions) == 0 {
+		return "➖"
+	}
+	for _, a := range actions {
+		if a.Type() == "remove" {
+			return "✅"
+		}
+	}
+	for _, a := range actions {
+		if a.Type() == "pause" {
+			return "⏸️"
+		}
+	}
+	for _, a := range actions {
+		if a.Type() == "tag" {
+			return "🏷️"
+		}
+	}
+	return "⚠️" // notify_only
+}
+
+// DominantActionType returns a human-readable label for the actions in a rule result.
+func DominantActionType(actions []ActionResult) string {
+	if len(actions) == 0 {
+		return "no matches"
+	}
+	var removed, paused, tagged, notified int
+	for _, a := range actions {
+		switch a.Type() {
+		case "remove":
+			removed++
+		case "pause":
+			paused++
+		case "tag":
+			tagged++
+		case "notify_only":
+			notified++
+		}
+	}
+	if removed > 0 {
+		return "removed"
+	}
+	if paused > 0 {
+		return "paused"
+	}
+	if tagged > 0 {
+		return "tagged"
+	}
+	return "notified"
+}
+
+// Type returns the action type for this result.
+func (a ActionResult) Type() string {
+	return a.ActionType
 }

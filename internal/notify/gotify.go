@@ -28,7 +28,7 @@ func (g *GotifyNotifier) SetHTTPClient(c HTTPDoer) { g.httpClient = c }
 func (g *GotifyNotifier) Name() string { return "Gotify" }
 
 func (g *GotifyNotifier) Send(summary *engine.Summary) error {
-	title := "seedprune Summary"
+	title := "seedprune"
 	msg := engine.FormatSummary(summary)
 	priority := 5
 	if len(summary.Errors) > 0 {
