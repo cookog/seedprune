@@ -120,21 +120,50 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 			continue
 		}
 
+		// Resolve the canonical disk space source for this rule's disk_space
+		// condition, if any, before evaluating anything. A condition with an
+		// explicit path always uses local statfs (valid even when seedprune
+		// runs on a different host than qBittorrent); otherwise it uses
+		// qBittorrent's server state. The same values feed both the condition
+		// evaluation and the strategy gate below so they can never disagree.
+		// When the required disk info is unavailable the rule is skipped
+		// (fail closed) rather than evaluated against 0 bytes free, which
+		// would otherwise make min_free_gb conditions trigger on a transient
+		// API failure.
+		var dc *config.DiskSpaceCondition
+		if rule.Condition != nil {
+			dc = findDiskSpaceCondition(rule.Condition)
+		}
+		freeBytes := int64(0)
+		totalBytes := int64(0)
+		if summary.DiskSpace != nil {
+			freeBytes = summary.DiskSpace.FreeBytes
+			totalBytes = summary.DiskSpace.TotalBytes
+		}
+		if dc != nil {
+			if dc.Path != "" {
+				info, err := e.diskChecker.CheckDiskSpace(dc.Path)
+				if err != nil {
+					errStr := fmt.Sprintf("rule '%s': cannot check disk space at %s: %v", rule.Name, dc.Path, err)
+					summary.Errors = append(summary.Errors, errStr)
+					e.logger.Printf("WARNING: %s — skipping rule", errStr)
+					continue
+				}
+				freeBytes = info.FreeBytes
+				totalBytes = info.TotalBytes
+			} else if summary.DiskSpace == nil {
+				errStr := fmt.Sprintf("rule '%s': disk space unavailable (qBittorrent server state failed), skipping rule", rule.Name)
+				summary.Errors = append(summary.Errors, errStr)
+				e.logger.Printf("WARNING: %s", errStr)
+				continue
+			}
+		}
+
 		// Evaluate conditions
 		var matches []*torrentWithHash
 
 		if rule.Condition != nil {
-			// Check if there's a disk_space condition
-			needsDiskInfo := hasDiskSpaceCondition(rule.Condition)
-
 			for _, c := range candidates {
-				freeBytes := int64(0)
-				totalBytes := int64(0)
-				if needsDiskInfo && summary.DiskSpace != nil {
-					freeBytes = summary.DiskSpace.FreeBytes
-					totalBytes = summary.DiskSpace.TotalBytes
-				}
-
 				ok, err := evaluateCondition(e.clock, rule.Condition, &c.Torrent, freeBytes, totalBytes)
 				if err != nil {
 					errStr := fmt.Sprintf("rule '%s' on '%s': %v", rule.Name, c.Name, err)
@@ -151,25 +180,15 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 			matches = candidates
 		}
 
-		// Apply disk space strategy if present
-		if strategy := rule.Strategy; strategy != "" && summary.DiskSpace != nil {
-			dc := findDiskSpaceCondition(rule.Condition)
-			if dc != nil {
-				diskInfo := summary.DiskSpace
-				if dc.Path != "" {
-					if localInfo, err := e.diskChecker.CheckDiskSpace(dc.Path); err == nil {
-						diskInfo = localInfo
-					} else {
-						e.logger.Printf("WARNING: Failed to check disk space at %s: %v", dc.Path, err)
-					}
-				}
-				if diskSpaceConditionMet(dc, diskInfo.FreeBytes, diskInfo.TotalBytes) {
-					sortTorrentsByStrategy(matches, strategy)
-				} else {
-					// Disk space condition not met, skip this rule's removal
-					e.logger.Printf("  Rule '%s': disk space condition not met, skipping", rule.Name)
-					continue
-				}
+		// Apply disk space strategy if present. Uses the same resolved disk
+		// values as the condition evaluation above.
+		if strategy := rule.Strategy; strategy != "" && dc != nil {
+			if diskSpaceConditionMet(dc, freeBytes, totalBytes) {
+				sortTorrentsByStrategy(matches, strategy)
+			} else {
+				// Disk space condition not met, skip this rule's removal
+				e.logger.Printf("  Rule '%s': disk space condition not met, skipping", rule.Name)
+				continue
 			}
 		}
 

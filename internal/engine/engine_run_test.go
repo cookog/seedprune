@@ -520,6 +520,112 @@ func (s *EngineRunTestSuite) TestRun_DeleteDataDefaultsFallback() {
 	s.client.AssertExpectations(s.T())
 }
 
+// TestRun_DiskCondition_FailsClosedWhenServerStateUnavailable verifies that a
+// rule with a disk_space condition (no path) is skipped entirely when
+// qBittorrent's server state cannot be fetched, instead of being evaluated
+// against 0 bytes free — which would trigger min_free_gb and mass-delete.
+func (s *EngineRunTestSuite) TestRun_DiskCondition_FailsClosedWhenServerStateUnavailable() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:    "disk-prune",
+				Action:  config.Action{Type: "remove"},
+				Filters: &config.RuleFilters{Status: []string{"uploading"}},
+				Condition: &config.ConditionNode{
+					DiskSpace: &config.DiskSpaceCondition{MinFreeGB: ptrInt64(50)},
+				},
+			},
+		},
+	}
+
+	t := qbittorrent.Torrent{Name: "aaa", Hash: "h1", State: "uploading", Ratio: 3}
+	s.client.On("GetTorrents", "all").Return([]qbittorrent.Torrent{t}, nil)
+	s.client.On("GetServerState").Return(nil, errors.New("connection timeout"))
+
+	summary, err := s.newEngine(cfg, false).Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Empty(summary.Removed)
+	s.Assert().Len(summary.Errors, 1)
+	s.Assert().Contains(summary.Errors[0], "disk space unavailable")
+	s.client.AssertNumberOfCalls(s.T(), "DeleteTorrents", 0)
+}
+
+// TestRun_DiskCondition_PathUsesLocalStats verifies that a disk_space
+// condition with an explicit path is evaluated against local statfs even when
+// qBittorrent reports plenty of free space, and that the same values drive
+// the strategy gate (no divergent second data source).
+func (s *EngineRunTestSuite) TestRun_DiskCondition_PathUsesLocalStats() {
+	gb := int64(1024 * 1024 * 1024)
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:     "disk-prune",
+				Action:   config.Action{Type: "remove"},
+				Strategy: "remove_largest",
+				Filters:  &config.RuleFilters{Status: []string{"uploading"}},
+				Condition: &config.ConditionNode{
+					DiskSpace: &config.DiskSpaceCondition{Path: "/data", MinFreeGB: ptrInt64(100)},
+				},
+			},
+		},
+	}
+
+	large := qbittorrent.Torrent{Name: "large", Hash: "h1", State: "uploading", Ratio: 3, Size: 10 * gb}
+	small := qbittorrent.Torrent{Name: "small", Hash: "h2", State: "uploading", Ratio: 2, Size: 5 * gb}
+	s.client.On("GetTorrents", "all").Return([]qbittorrent.Torrent{large, small}, nil)
+	// qBittorrent reports 10 TiB free: if the engine (wrongly) used server
+	// state, the 100 GiB condition would not trigger and nothing is removed.
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 10 * 1024 * gb}, nil)
+	// Local disk is nearly full: 50 GiB free < 100 GiB threshold -> triggered.
+	s.diskChecker.On("CheckDiskSpace", "/data").Return(&DiskSpaceInfo{FreeBytes: 50 * gb, TotalBytes: 1000 * gb}, nil)
+	s.client.On("DeleteTorrents", []string{"h1", "h2"}, false).Return(nil)
+
+	summary, err := s.newEngine(cfg, false).Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Len(summary.Removed, 2)
+	s.Assert().Equal("large", summary.Removed[0].TorrentName) // remove_largest order
+	s.Assert().Equal("small", summary.Removed[1].TorrentName)
+	s.client.AssertExpectations(s.T())
+}
+
+// TestRun_DiskCondition_PathCheckFails_FailsClosed verifies that a rule is
+// skipped — not evaluated against qBittorrent's server state — when the local
+// statfs check for its explicit path fails.
+func (s *EngineRunTestSuite) TestRun_DiskCondition_PathCheckFails_FailsClosed() {
+	cfg := &config.Config{
+		QBit: config.QBitConfig{URL: "http://localhost"},
+		Rules: []config.Rule{
+			{
+				Name:    "disk-prune",
+				Action:  config.Action{Type: "remove"},
+				Filters: &config.RuleFilters{Status: []string{"uploading"}},
+				Condition: &config.ConditionNode{
+					DiskSpace: &config.DiskSpaceCondition{Path: "/data", MinFreeGB: ptrInt64(50)},
+				},
+			},
+		},
+	}
+
+	t := qbittorrent.Torrent{Name: "aaa", Hash: "h1", State: "uploading", Ratio: 3}
+	s.client.On("GetTorrents", "all").Return([]qbittorrent.Torrent{t}, nil)
+	// Server state says the disk is nearly full, but it must not be used
+	// because the condition names an explicit local path.
+	s.client.On("GetServerState").Return(&qbittorrent.ServerState{FreeSpaceOnDisk: 1024 * 1024}, nil)
+	s.diskChecker.On("CheckDiskSpace", "/data").Return(nil, errors.New("statfs failed"))
+
+	summary, err := s.newEngine(cfg, false).Run(ctx())
+	s.Require().NoError(err)
+	s.Require().NotNil(summary)
+	s.Assert().Empty(summary.Removed)
+	s.Assert().Len(summary.Errors, 1)
+	s.Assert().Contains(summary.Errors[0], "cannot check disk space")
+	s.client.AssertNumberOfCalls(s.T(), "DeleteTorrents", 0)
+}
+
 func TestEngineRunTestSuite(t *testing.T) {
 	suite.Run(t, new(EngineRunTestSuite))
 }

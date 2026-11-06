@@ -256,6 +256,23 @@ func TestValidateConditionNode(t *testing.T) {
 		assert.NoError(t, validateConditionNode(n, "test"))
 	})
 
+	t.Run("valid disk_space percent with path", func(t *testing.T) {
+		pct := 10.0
+		n := &ConditionNode{DiskSpace: &DiskSpaceCondition{Path: "/downloads", MinFreePercent: &pct}}
+		assert.NoError(t, validateConditionNode(n, "test"))
+	})
+
+	t.Run("disk_space percent without path", func(t *testing.T) {
+		pct := 10.0
+		n := &ConditionNode{DiskSpace: &DiskSpaceCondition{MinFreePercent: &pct}}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "min_free_percent requires 'path'")
+	})
+
+	t.Run("disk_space without thresholds", func(t *testing.T) {
+		n := &ConditionNode{DiskSpace: &DiskSpaceCondition{}}
+		assert.ErrorContains(t, validateConditionNode(n, "test"), "requires min_free_gb and/or min_free_percent")
+	})
+
 	t.Run("valid AND", func(t *testing.T) {
 		n := &ConditionNode{
 			All: []ConditionNode{

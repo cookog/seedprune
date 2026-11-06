@@ -189,7 +189,15 @@ func validateConditionNode(n *ConditionNode, path string) error {
 			return fmt.Errorf("%s: unknown operator '%s'. Valid operators: %v", path, n.Op, mapKeys(validOps))
 		}
 	}
-	// DiskSpace doesn't need extra validation beyond yaml unmarshaling
+	if n.DiskSpace != nil {
+		dc := n.DiskSpace
+		if dc.MinFreeGB == nil && dc.MinFreePercent == nil {
+			return fmt.Errorf("%s: disk_space condition requires min_free_gb and/or min_free_percent", path)
+		}
+		if dc.MinFreePercent != nil && dc.Path == "" {
+			return fmt.Errorf("%s: min_free_percent requires 'path' to be set (qBittorrent does not report total disk size)", path)
+		}
+	}
 	return nil
 }
 
