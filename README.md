@@ -46,6 +46,26 @@ services:
       - TZ=UTC
 ```
 
+### Secrets via environment variables
+
+Any `$VAR` or `${VAR}` reference in the config file is substituted from the
+environment before it is parsed, so credentials don't have to live in the file:
+
+```yaml
+qbit:
+  url: "http://localhost:8080"
+  username: "admin"
+  password: "${QBIT_PASSWORD}"
+```
+
+```bash
+QBIT_PASSWORD=adminadmin go run ./cmd/seedprune --config config.yml
+```
+
+A reference to an **unset** variable is a load error (the tool exits before
+doing anything). A variable that is set but empty expands to an empty string;
+required fields like `qbit.password` are then rejected by validation.
+
 ## How It Works
 
 ```
@@ -91,7 +111,7 @@ services:
 
 Each rule has:
 
-- **`filters`** — Narrow scope by category, tracker (substring), status, tags (with `excluded_*` variants)
+- **`filters`** — Narrow scope by category, tracker (URL substring, case-insensitive), status, tags (with `excluded_*` variants)
 - **`condition`** — Recursive AND/OR/NOT tree of field comparisons or `disk_space` check
 - **`strategy`** — Ordering for disk-space-triggered removals (8 strategies)
 - **`action`** — `remove`, `pause`, `tag`, or `notify_only`
@@ -169,9 +189,9 @@ Each rule has:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--config` | `config.yml` | Path to YAML config file |
+| `--config` | `$SEEDPRUNE_CONFIG` or `config.yml` | Path to YAML config file |
 | `--dry-run` | from config | Log actions without performing them |
-| `--view` | `false` | View parsed config and exit (alias for `--dry-run`) |
+| `--view` | `false` | Print the parsed configuration (with defaults applied) and exit |
 | `--test-notify` | `false` | Send a test message to all notifiers and exit |
 
 ## Directory Structure

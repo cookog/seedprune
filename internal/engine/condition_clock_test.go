@@ -119,6 +119,124 @@ func TestTimeIndependentFieldsDontCrash(t *testing.T) {
 	}
 }
 
+// TestOperatorEpsilonBand verifies the consistent epsilon-band semantics: the
+// band [cmp-eps, cmp+eps] is "approximately equal"; strict operators (gt/lt)
+// require being outside the band on the correct side, and the inclusive
+// operators (gte/lte) are their exact negations.
+func TestOperatorEpsilonBand(t *testing.T) {
+	const eps = 1e-9
+
+	tests := []struct {
+		name string
+		op   string
+		val  float64
+		cmp  float64
+		want bool
+	}{
+		// gt: strictly above the band
+		{"gt-above-band", "gt", 1 + 10*eps, 1.0, true},
+		{"gt-inside-upper-band", "gt", 1 + eps/2, 1.0, false},
+		{"gt-at-threshold", "gt", 1, 1.0, false},
+		{"gt-below", "gt", 1 - 10*eps, 1.0, false},
+
+		// gte: at or above the lower band edge (¬gt)
+		{"gte-inside-lower-band", "gte", 1 - eps/2, 1.0, true},
+		{"gte-at-threshold", "gte", 1, 1.0, true},
+		{"gte-above", "gte", 1 + 10*eps, 1.0, true},
+		{"gte-well-below", "gte", 1 - 10*eps, 1.0, false},
+
+		// lt: strictly below the band
+		{"lt-well-below", "lt", 1 - 10*eps, 1.0, true},
+		{"lt-inside-lower-band", "lt", 1 - eps/2, 1.0, false},
+		{"lt-at-threshold", "lt", 1, 1.0, false},
+		{"lt-above", "lt", 1 + 10*eps, 1.0, false},
+
+		// lte: at or below the upper band edge (¬lt)
+		{"lte-inside-upper-band", "lte", 1 + eps/2, 1.0, true},
+		{"lte-at-threshold", "lte", 1, 1.0, true},
+		{"lte-below", "lte", 1 - 10*eps, 1.0, true},
+		{"lte-well-above", "lte", 1 + 10*eps, 1.0, false},
+
+		// eq / neq: band membership
+		{"eq-inside-band", "eq", 1 + eps/2, 1.0, true},
+		{"eq-at-threshold", "eq", 1, 1.0, true},
+		{"eq-outside-band", "eq", 1 + 10*eps, 1.0, false},
+		{"neq-outside-band", "neq", 1 + 10*eps, 1.0, true},
+		{"neq-inside-band", "neq", 1 - eps/2, 1.0, false},
+		{"neq-at-threshold", "neq", 1, 1.0, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &config.ConditionNode{Field: "ratio", Op: tc.op, Value: tc.cmp}
+			ok, err := evaluateCondition(FakeClock{}, node, &qbittorrent.Torrent{Ratio: tc.val}, 0, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, ok)
+		})
+	}
+}
+
+// TestOperatorInvariants checks the logical relationships between operators
+// hold across values on both sides of the epsilon band.
+func TestOperatorInvariants(t *testing.T) {
+	const eps = 1e-9
+	cmp := 2.5
+	values := []float64{cmp - 100*eps, cmp - 10*eps, cmp - eps/2, cmp, cmp + eps/2, cmp + 10*eps, cmp + 100*eps}
+
+	eval := func(op string, val float64) bool {
+		node := &config.ConditionNode{Field: "ratio", Op: op, Value: cmp}
+		ok, err := evaluateCondition(FakeClock{}, node, &qbittorrent.Torrent{Ratio: val}, 0, 0)
+		require.NoError(t, err)
+		return ok
+	}
+
+	for _, val := range values {
+		gt, gte := eval("gt", val), eval("gte", val)
+		lt, lte := eval("lt", val), eval("lte", val)
+		eq, neq := eval("eq", val), eval("neq", val)
+
+		assert.True(t, !gt || gte, "gt ⇒ gte at %v", val)
+		assert.True(t, !lt || lte, "lt ⇒ lte at %v", val)
+		assert.Equal(t, !gt, lte, "lte = ¬gt at %v", val)
+		assert.Equal(t, !lt, gte, "gte = ¬lt at %v", val)
+		assert.Equal(t, !eq, neq, "neq = ¬eq at %v", val)
+	}
+}
+
+// TestNegativeAgesClampedToZero verifies that added_hours and
+// last_activity_hours never go negative when qBittorrent reports a future
+// timestamp (clock skew).
+func TestNegativeAgesClampedToZero(t *testing.T) {
+	now := time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+	clock := FakeClock{T: now}
+
+	// Future AddedOn (clock skew): added_hours would be -5h, must clamp to 0.
+	torrent := &qbittorrent.Torrent{AddedOn: now.Add(5 * time.Hour).Unix()}
+
+	node := &config.ConditionNode{Field: "added_hours", Op: "eq", Value: float64(0)}
+	ok, err := evaluateCondition(clock, node, torrent, 0, 0)
+	require.NoError(t, err)
+	assert.True(t, ok, "future AddedOn should clamp added_hours to 0")
+
+	node = &config.ConditionNode{Field: "added_hours", Op: "lt", Value: float64(1)}
+	ok, err = evaluateCondition(clock, node, torrent, 0, 0)
+	require.NoError(t, err)
+	assert.True(t, ok, "clamped added_hours (0) should be < 1")
+
+	// Future LastActivity: last_activity_hours would be negative, must clamp to 0.
+	torrent = &qbittorrent.Torrent{LastActivity: now.Add(2 * time.Hour).Unix()}
+
+	node = &config.ConditionNode{Field: "last_activity_hours", Op: "eq", Value: float64(0)}
+	ok, err = evaluateCondition(clock, node, torrent, 0, 0)
+	require.NoError(t, err)
+	assert.True(t, ok, "future LastActivity should clamp last_activity_hours to 0")
+
+	node = &config.ConditionNode{Field: "last_activity_hours", Op: "gt", Value: float64(0)}
+	ok, err = evaluateCondition(clock, node, torrent, 0, 0)
+	require.NoError(t, err)
+	assert.False(t, ok, "clamped last_activity_hours (0) should not be > 0")
+}
+
 func TestDiskSpaceConditionWithClock(t *testing.T) {
 	clock := FakeClock{T: time.Now()}
 

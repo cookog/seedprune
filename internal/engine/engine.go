@@ -31,6 +31,7 @@ type ActionResult struct {
 	Reason      string
 	DeleteData  bool   // only meaningful for "remove" actions
 	ActionType  string // "remove", "pause", "tag", or "notify_only"
+	Tag         string // tag value for "tag" actions, resolved when the result is built
 }
 
 // Runner is the interface for executing a rule evaluation cycle.
@@ -212,6 +213,7 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 				summary.Paused = append(summary.Paused, result)
 			case "tag":
 				result.ActionType = "tag"
+				result.Tag = rule.Action.TagWith
 				result.Reason = fmt.Sprintf("tagged with '%s' by rule '%s'", rule.Action.TagWith, rule.Name)
 				summary.Tagged = append(summary.Tagged, result)
 			case "notify_only":
@@ -223,11 +225,10 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 		}
 	}
 
-	// Perform actions (unless dry-run)
+	// Perform actions (unless dry-run). Failures are recorded in
+	// summary.Errors by executeActions itself and never abort the run.
 	if !e.dryRun {
-		if err := e.executeActions(summary); err != nil {
-			summary.Errors = append(summary.Errors, err.Error())
-		}
+		e.executeActions(summary)
 	} else {
 		e.logger.Printf("DRY RUN — no actions will be taken")
 	}
@@ -236,7 +237,10 @@ func (e *Engine) Run(ctx context.Context) (*Summary, error) {
 }
 
 // executeActions performs the actual API calls for each action.
-func (e *Engine) executeActions(s *Summary) error {
+// Each failed group appends its own entry to s.Errors and the remaining
+// groups still run, so one bad API call can't silently skip the pause/tag
+// work that follows it (and notifications report what actually happened).
+func (e *Engine) executeActions(s *Summary) {
 	// Remove — split into two groups based on per-result DeleteData
 	if len(s.Removed) > 0 {
 		var deleteYes, deleteNo []string
@@ -262,7 +266,9 @@ func (e *Engine) executeActions(s *Summary) error {
 				e.logger.Printf("  %s", h)
 			}
 			if err := e.client.DeleteTorrents(group.hashes, group.deleteData); err != nil {
-				return fmt.Errorf("removing torrents: %w", err)
+				errMsg := fmt.Sprintf("removing torrents: %v", err)
+				s.Errors = append(s.Errors, errMsg)
+				e.logger.Printf("ERROR: %s", errMsg)
 			}
 		}
 	}
@@ -272,32 +278,31 @@ func (e *Engine) executeActions(s *Summary) error {
 		hashes := extractHashes(s.Paused)
 		e.logger.Printf("Pausing %d torrents...", len(hashes))
 		if err := e.client.PauseTorrents(hashes); err != nil {
-			return fmt.Errorf("pausing torrents: %w", err)
+			errMsg := fmt.Sprintf("pausing torrents: %v", err)
+			s.Errors = append(s.Errors, errMsg)
+			e.logger.Printf("ERROR: %s", errMsg)
 		}
 	}
 
 	// Tag
 	if len(s.Tagged) > 0 {
-		// Group by tag value
+		// Group by the tag recorded on each result when it was built.
 		tagGroups := make(map[string][]string)
 		for _, t := range s.Tagged {
-			// Extract tag from the action
-			for _, rule := range e.cfg.Rules {
-				if rule.Name == t.RuleName && rule.Action.TagWith != "" {
-					tagGroups[rule.Action.TagWith] = append(tagGroups[rule.Action.TagWith], t.TorrentHash)
-					break
-				}
+			if t.Tag == "" {
+				continue
 			}
+			tagGroups[t.Tag] = append(tagGroups[t.Tag], t.TorrentHash)
 		}
 		for tag, hashes := range tagGroups {
 			e.logger.Printf("Tagging %d torrents with '%s'...", len(hashes), tag)
 			if err := e.client.AddTags(hashes, tag); err != nil {
-				return fmt.Errorf("tagging torrents: %w", err)
+				errMsg := fmt.Sprintf("tagging torrents: %v", err)
+				s.Errors = append(s.Errors, errMsg)
+				e.logger.Printf("ERROR: %s", errMsg)
 			}
 		}
 	}
-
-	return nil
 }
 
 func extractHashes(results []ActionResult) []string {
@@ -368,9 +373,9 @@ type RuleResult struct {
 }
 
 // GroupByRule groups all actions in the summary by rule name.
-// Rules with no actions are included as empty groups to show they were evaluated.
-// Order follows the config rule order: actions are grouped preserving the order
-// they were appended (removals first, then pauses, then tags, then notify-only).
+// Rules with no actions are NOT listed — only rules that acted on at least
+// one torrent appear. Order follows the order actions were appended
+// (removals first, then pauses, then tags, then notify-only).
 func (s *Summary) GroupByRule() []RuleResult {
 	seen := make(map[string]int) // rule name → index in result
 	var result []RuleResult
@@ -404,7 +409,7 @@ func (s *Summary) GroupByRule() []RuleResult {
 	return result
 }
 
-// FormatSummary returns a human-readable summary string in Option C format.
+// FormatSummary returns a human-readable summary string of the run.
 func FormatSummary(s *Summary) string {
 	reclaimedGB := float64(s.ReclaimedBytes) / (1024 * 1024 * 1024)
 

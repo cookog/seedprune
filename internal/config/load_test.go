@@ -1,6 +1,9 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -342,6 +345,73 @@ func TestValidateConditionNode(t *testing.T) {
 		}
 		assert.ErrorContains(t, validateConditionNode(n, "test"), "unknown field 'bogus'")
 	})
+}
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config.yml")
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+	return p
+}
+
+const envTestBaseConfig = `
+qbit:
+  url: http://localhost:8080
+  username: admin
+  password: $SEEDPRUNE_TEST_QBIT_PASS
+schedule:
+  mode: once
+rules:
+  - name: r1
+    condition:
+      field: ratio
+      op: gt
+      value: 2
+    action:
+      type: remove
+notifications:
+  gotify:
+    url: http://localhost:8081
+    token: ${SEEDPRUNE_TEST_GOTIFY_TOKEN}
+`
+
+func TestLoad_ExpandsEnvVars(t *testing.T) {
+	t.Setenv("SEEDPRUNE_TEST_QBIT_PASS", "s3cret")
+	t.Setenv("SEEDPRUNE_TEST_GOTIFY_TOKEN", "tok-123")
+
+	cfg, err := Load(writeConfig(t, envTestBaseConfig))
+	require.NoError(t, err)
+	assert.Equal(t, "s3cret", cfg.QBit.Password, "$VAR form should expand")
+	assert.Equal(t, "tok-123", cfg.Notifications.Gotify.Token, "${VAR} form should expand")
+}
+
+func TestLoad_UnsetEnvVarFails(t *testing.T) {
+	_, err := Load(writeConfig(t, envTestBaseConfig)) // no t.Setenv — vars unset
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "unset environment variable")
+	assert.ErrorContains(t, err, "SEEDPRUNE_TEST_GOTIFY_TOKEN")
+	assert.ErrorContains(t, err, "SEEDPRUNE_TEST_QBIT_PASS")
+}
+
+func TestLoad_EmptyEnvVarAllowed(t *testing.T) {
+	// Set-but-empty is distinct from unset: it expands to "" and any
+	// requirement for a non-empty value is caught by validation instead.
+	t.Setenv("SEEDPRUNE_TEST_QBIT_PASS", "")
+	t.Setenv("SEEDPRUNE_TEST_GOTIFY_TOKEN", "tok")
+
+	_, err := Load(writeConfig(t, envTestBaseConfig))
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "qbit.password is required")
+}
+
+func TestLoad_LiteralDollarNotIdentifiedAsVar(t *testing.T) {
+	// A '$' not followed by a letter, digit, or '_' is left alone.
+	t.Setenv("SEEDPRUNE_TEST_QBIT_PASS", "pass")
+	t.Setenv("SEEDPRUNE_TEST_GOTIFY_TOKEN", "tok")
+
+	cfg, err := Load(writeConfig(t, strings.Replace(envTestBaseConfig, "value: 2", "value: 2 # cost: $ (five dollars)", 1)))
+	require.NoError(t, err)
+	assert.Equal(t, "pass", cfg.QBit.Password)
 }
 
 func boolPtr(b bool) *bool    { return &b }

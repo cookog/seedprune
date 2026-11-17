@@ -4,19 +4,28 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
 // Load reads and parses a YAML config file, applying defaults and validation.
+// $VAR and ${VAR} references in the file are substituted from the process
+// environment before parsing, so secrets can live in env vars instead of the
+// config file. A reference to an unset variable is a load error.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
 
+	expanded, missing := expandEnvVars(data)
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("config references unset environment variable(s): %s", strings.Join(missing, ", "))
+	}
+
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if err := yaml.Unmarshal(expanded, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
 
@@ -29,6 +38,31 @@ func Load(path string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// expandEnvVars substitutes $VAR and ${VAR} references with values from the
+// process environment. Names that are not set at all are collected (sorted,
+// deduplicated) and returned so the caller can fail explicitly instead of
+// silently substituting an empty string. Note: a literal '$' followed by a
+// letter, digit, or '_' in a config value is treated as a reference (os.Expand
+// semantics); there is no escape sequence, so such values should use an env
+// var.
+func expandEnvVars(data []byte) ([]byte, []string) {
+	missing := map[string]bool{}
+	out := os.Expand(string(data), func(key string) string {
+		val, ok := os.LookupEnv(key)
+		if !ok {
+			missing[key] = true
+			return ""
+		}
+		return val
+	})
+	names := make([]string, 0, len(missing))
+	for k := range missing {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return []byte(out), names
 }
 
 func (c *Config) applyDefaults() {
@@ -47,7 +81,11 @@ func (c *Config) applyDefaults() {
 			c.Rules[i].Enabled = &enabled
 		}
 		if c.Rules[i].Action.DeleteData == nil {
-			c.Rules[i].Action.DeleteData = &c.Defaults.DeleteData
+			// Copy the value into a per-rule bool. Sharing &c.Defaults.DeleteData
+			// would alias every rule to the same pointer, so a later per-rule
+			// override could silently change other rules' behavior.
+			dd := c.Defaults.DeleteData
+			c.Rules[i].Action.DeleteData = &dd
 		}
 	}
 }
@@ -80,12 +118,25 @@ func (c *Config) validate() error {
 	if len(c.Rules) == 0 {
 		return fmt.Errorf("at least one rule is required")
 	}
+	seenRuleNames := make(map[string]int, len(c.Rules))
 	for i, rule := range c.Rules {
 		if rule.Name == "" {
 			return fmt.Errorf("rule[%d]: name is required", i)
 		}
+		if prev, dup := seenRuleNames[rule.Name]; dup {
+			return fmt.Errorf("rule[%d]: duplicate rule name '%s' (first used by rule[%d])", i, rule.Name, prev)
+		}
+		seenRuleNames[rule.Name] = i
 		if err := validateAction(rule.Action, i); err != nil {
 			return err
+		}
+		if rule.Strategy != "" {
+			if !validStrategies[rule.Strategy] {
+				return fmt.Errorf("rule[%d].strategy must be one of: %v", i, mapKeys(validStrategies))
+			}
+			if rule.Condition == nil || !conditionHasDiskSpace(rule.Condition) {
+				return fmt.Errorf("rule[%d]: strategy '%s' requires a disk_space condition in the rule's condition", i, rule.Strategy)
+			}
 		}
 		if rule.Condition != nil {
 			if err := validateConditionNode(rule.Condition, fmt.Sprintf("rule[%d].condition", i)); err != nil {
@@ -107,6 +158,43 @@ func validateAction(a Action, ruleIdx int) error {
 		return fmt.Errorf("rule[%d].action.tag_with is required when action.type is 'tag'", ruleIdx)
 	}
 	return nil
+}
+
+// validStrategies mirrors the strategy set understood by the engine's disk
+// space sorter (internal/engine/disk.go). Keep the two in sync.
+var validStrategies = map[string]bool{
+	"remove_largest":       true,
+	"remove_smallest":      true,
+	"remove_oldest":        true,
+	"remove_newest":        true,
+	"remove_lowest_ratio":  true,
+	"remove_highest_ratio": true,
+	"remove_slowest":       true,
+	"remove_fastest":       true,
+}
+
+// conditionHasDiskSpace reports whether the condition tree contains a
+// disk_space condition reachable via all/any branches. It mirrors the
+// engine's findDiskSpaceCondition, which deliberately does not descend into
+// `not` branches (a negated disk_space condition never gates a strategy).
+func conditionHasDiskSpace(n *ConditionNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.DiskSpace != nil {
+		return true
+	}
+	for i := range n.All {
+		if conditionHasDiskSpace(&n.All[i]) {
+			return true
+		}
+	}
+	for i := range n.Any {
+		if conditionHasDiskSpace(&n.Any[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 var validFields = map[string]bool{

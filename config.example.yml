@@ -3,12 +3,20 @@
 # =============================================================================
 # This tool monitors torrents in qBittorrent and removes/pauses/tags them
 # based on configurable rules. No rules are hardcoded — define your own logic.
+#
+# Environment variables: any $VAR or ${VAR} reference in this file is
+# substituted from the environment before parsing. Reference to an UNSET
+# variable is a load error. Use this to keep secrets out of the file:
+#
+#   password: "${QBIT_PASSWORD}"
 # =============================================================================
 
 # ── Connection to qBittorrent WebUI ──────────────────────────────────────────
 qbit:
   url: "http://localhost:8080"
   username: "admin"
+  # Prefer an env var over a literal password (requires QBIT_PASSWORD to be set):
+  # password: "${QBIT_PASSWORD}"
   password: "adminadmin"
   # bypass_auth: true          # skip login when qBittorrent has "Bypass authentication for localhost" enabled
   timeout: 30s
@@ -32,7 +40,7 @@ defaults:
 #     webhook_url: "https://discord.com/api/webhooks/YOUR_WEBHOOK"
 #   gotify:
 #     url: "https://gotify.example.com"
-#     token: "YOUR_GOTIFY_TOKEN"
+#     token: "${GOTIFY_TOKEN}"    # env var substitution works here too
 #   webhook:
 #     url: "https://my-hooks.example.com/seedprune"
 #     headers:
@@ -47,8 +55,8 @@ defaults:
 # FILTERS (optional): narrow which torrents this rule applies to
 #   categories:         list of category names
 #   excluded_categories: list of category names to skip
-#   trackers:           list of tracker hostname substrings
-#   excluded_trackers:  list of tracker hostname substrings to skip
+#   trackers:           list of tracker URL substrings (case-insensitive)
+#   excluded_trackers:  list of tracker URL substrings to skip (case-insensitive)
 #   status:             list of states (uploading, pausedUP, stalledUP, etc.)
 #   excluded_status:    list of states to skip
 #   tags:               list of tags
@@ -106,6 +114,22 @@ defaults:
 # ═════════════════════════════════════════════════════════════════════════════
 
 rules:
+
+  # ── Active starter rule (safe: notify only, never modifies torrents) ────
+  # The config needs at least one active rule to pass validation. This one
+  # only matches torrents in the "seedprune-example" category that reached
+  # a 1.0 ratio and just sends a notification — it removes, pauses, and tags
+  # nothing. Replace it with your own rules (see the examples below).
+  - name: "example-notify-only"
+    description: "Starter rule — change or remove to define your own rules"
+    filters:
+      categories: ["seedprune-example"]
+    condition:
+      field: ratio
+      op: gte
+      value: 1.0
+    action:
+      type: notify_only
 
   # ── Example 1: Ratio / Seed-Time Minimums ───────────────────────────────
   # Remove torrents that have reached the minimum ratio or seed time:

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -261,5 +262,132 @@ func TestGetServerState_BeforeFirstCallReturnsError(t *testing.T) {
 	_, err := client.GetServerState()
 	if err == nil {
 		t.Fatal("expected error when no server state available")
+	}
+}
+
+// --- 403 re-login tests ---
+
+func TestRetry_403TriggersReLogin(t *testing.T) {
+	const freshSID = "fresh-sid-123"
+	infoCalls, loginCalls := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			loginCalls++
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: freshSID})
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "Ok.")
+		case "/api/v2/torrents/info":
+			infoCalls++
+			c, _ := r.Cookie("SID")
+			if c == nil || c.Value != freshSID {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode([]Torrent{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "admin", "pass", false, 30*time.Second, 2)
+	client.retryWait = time.Nanosecond
+	client.sid = "stale-sid" // simulate an existing (now stale) session
+
+	_, err := client.GetTorrents("all")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if infoCalls != 2 {
+		t.Errorf("expected 2 info calls (403 then success), got %d", infoCalls)
+	}
+	if loginCalls != 1 {
+		t.Errorf("expected exactly 1 re-login, got %d", loginCalls)
+	}
+	if client.sid != freshSID {
+		t.Errorf("expected sid=%q after re-login, got %q", freshSID, client.sid)
+	}
+}
+
+func TestRetry_403AfterReLoginStillFails(t *testing.T) {
+	infoCalls, loginCalls := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			loginCalls++
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "another-sid"})
+			w.WriteHeader(http.StatusOK)
+		default:
+			infoCalls++
+			w.WriteHeader(http.StatusForbidden) // always unauthorized
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "admin", "pass", false, 30*time.Second, 2)
+	client.retryWait = time.Nanosecond
+	client.sid = "stale-sid"
+
+	_, err := client.GetTorrents("all")
+	if err == nil {
+		t.Fatal("expected error when 403 persists after re-login")
+	}
+	if infoCalls != 2 {
+		t.Errorf("expected 2 info calls, got %d", infoCalls)
+	}
+	if loginCalls != 1 {
+		t.Errorf("expected exactly 1 re-login (no repeated logins), got %d", loginCalls)
+	}
+}
+
+func TestRetry_5xxExhausted(t *testing.T) {
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "", "", false, 30*time.Second, 2)
+	client.bypassAuth = true
+	client.retryWait = time.Nanosecond
+
+	_, err := client.GetTorrents("all")
+	if err == nil {
+		t.Fatal("expected error after exhausting retries")
+	}
+	if attempts != 3 {
+		t.Errorf("expected 3 attempts (1 + 2 retries), got %d", attempts)
+	}
+	if !strings.Contains(err.Error(), "after 2 retries") {
+		t.Errorf("expected error to mention exhausted retries, got: %v", err)
+	}
+}
+
+// TestGetServerState_RidIncrements verifies the incremental-sync rid is sent
+// as a query parameter and advances with each response.
+func TestGetServerState_RidIncrements(t *testing.T) {
+	rids := []string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rids = append(rids, r.URL.Query().Get("rid"))
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"rid":1,"full_update":true,"server_state":{"free_space_on_disk":42}}`)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "", "", false, 30*time.Second, 0)
+	client.bypassAuth = true
+
+	if _, err := client.GetServerState(); err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	if _, err := client.GetServerState(); err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+
+	if len(rids) != 2 || rids[0] != "0" || rids[1] != "1" {
+		t.Errorf("expected rid sequence [0 1], got %v", rids)
 	}
 }

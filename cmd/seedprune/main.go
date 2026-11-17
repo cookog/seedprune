@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 	"os"
 
@@ -10,19 +11,16 @@ import (
 	"github.com/cookog/seedprune/internal/notify"
 	"github.com/cookog/seedprune/internal/qbittorrent"
 	"github.com/cookog/seedprune/internal/scheduler"
+
+	"gopkg.in/yaml.v3"
 )
 
 func main() {
-	configPath := flag.String("config", "config.yml", "Path to YAML configuration file")
+	configPath := flag.String("config", envOr("SEEDPRUNE_CONFIG", "config.yml"), "Path to YAML configuration file (default: $SEEDPRUNE_CONFIG or config.yml)")
 	dryRun := flag.Bool("dry-run", false, "Preview what would be removed without actually doing it")
-	view := flag.Bool("view", false, "Alias for --dry-run (preview mode)")
+	view := flag.Bool("view", false, "Print the parsed configuration (with defaults applied) and exit")
 	testNotify := flag.Bool("test-notify", false, "Send a test message to all configured notifiers and exit")
 	flag.Parse()
-
-	// --view is an alias for --dry-run
-	if *view {
-		*dryRun = true
-	}
 
 	logger := log.New(os.Stdout, "[seedprune] ", log.LstdFlags|log.Lmsgprefix)
 
@@ -32,6 +30,24 @@ func main() {
 		logger.Fatalf("Failed to load config: %v", err)
 	}
 	logger.Printf("Loaded config from %s with %d rules", *configPath, len(cfg.Rules))
+
+	// The config holds a qBittorrent password in plaintext. Warn if the file
+	// is readable by group or others so operators can tighten permissions.
+	if fi, statErr := os.Stat(*configPath); statErr == nil {
+		if mode := fi.Mode().Perm(); mode&0o044 != 0 {
+			logger.Printf("WARNING: config file %s is readable by group/others (mode %#o) and contains credentials — consider 'chmod 600 %s'", *configPath, mode, *configPath)
+		}
+	}
+
+	// --view: print the parsed configuration (with defaults applied) and exit.
+	if *view {
+		out, marshalErr := yaml.Marshal(cfg)
+		if marshalErr != nil {
+			logger.Fatalf("Failed to marshal config for --view: %v", marshalErr)
+		}
+		fmt.Print(string(out))
+		return
+	}
 
 	// Build notifiers
 	notifiers := buildNotifiers(cfg, logger)
@@ -130,4 +146,14 @@ func runTestNotify(notifiers []notify.Notifier, logger *log.Logger) {
 	} else {
 		logger.Println("One or more notification tests failed — check your config.")
 	}
+}
+
+// envOr returns the value of environment variable key if it is set and
+// non-empty, otherwise fallback. This lets the Dockerfile's SEEDPRUNE_CONFIG
+// ENV actually change the default config path.
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }

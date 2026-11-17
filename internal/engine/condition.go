@@ -69,7 +69,11 @@ func compareField(clock Clock, field, op string, rawValue interface{}, t *qbitto
 		case "time_active_hours":
 			return float64(t.TimeActive) / 3600.0, nil
 		case "added_hours":
-			return float64(nowUnix-t.AddedOn) / 3600.0, nil
+			hours := float64(nowUnix-t.AddedOn) / 3600.0
+			if hours < 0 {
+				hours = 0 // qBittorrent can report 0 or a future timestamp (clock skew)
+			}
+			return hours, nil
 		case "size_gb":
 			return float64(t.Size) / (1024 * 1024 * 1024), nil
 		case "uploaded_gb":
@@ -101,7 +105,11 @@ func compareField(clock Clock, field, op string, rawValue interface{}, t *qbitto
 		case "num_incomplete":
 			return float64(t.NumIncomplete), nil
 		case "last_activity_hours":
-			return float64(nowUnix-t.LastActivity) / 3600.0, nil
+			hours := float64(nowUnix-t.LastActivity) / 3600.0
+			if hours < 0 {
+				hours = 0 // qBittorrent can report 0 or a future timestamp (clock skew)
+			}
+			return hours, nil
 		default:
 			return 0, fmt.Errorf("unknown field: %s", field)
 		}
@@ -117,19 +125,26 @@ func compareField(clock Clock, field, op string, rawValue interface{}, t *qbitto
 		return false, fmt.Errorf("converting value for field %s: %w", field, err)
 	}
 
+	// All operators share one epsilon band around the threshold so that float
+	// imprecision can't flip a comparison. The band [cmp-eps, cmp+eps] is the
+	// "approximately equal" region: eq/neq test membership in it, the strict
+	// operators (gt/lt) require being *outside* it on the correct side, and the
+	// inclusive ones (gte/lte) are their exact negations. This keeps the logical
+	// invariants intact: gt ⇒ gte, lt ⇒ lte, lte = ¬gt, gte = ¬lt.
+	const eps = 1e-9
 	switch op {
 	case "gt":
-		return val > cmpVal, nil
+		return val > cmpVal+eps, nil
 	case "gte":
-		return val >= cmpVal || math.Abs(val-cmpVal) < 1e-9, nil
+		return val >= cmpVal-eps, nil
 	case "lt":
-		return val < cmpVal, nil
+		return val < cmpVal-eps, nil
 	case "lte":
-		return val <= cmpVal || math.Abs(val-cmpVal) < 1e-9, nil
+		return val <= cmpVal+eps, nil
 	case "eq":
-		return math.Abs(val-cmpVal) < 1e-9, nil
+		return math.Abs(val-cmpVal) < eps, nil
 	case "neq":
-		return math.Abs(val-cmpVal) >= 1e-9, nil
+		return math.Abs(val-cmpVal) >= eps, nil
 	default:
 		return false, fmt.Errorf("unknown operator: %s", op)
 	}
@@ -166,7 +181,7 @@ func filterMatches(filters *config.RuleFilters, t *qbittorrent.Torrent) bool {
 		}
 	}
 
-	// Trackers — match against hostname in tracker URL
+	// Trackers — case-insensitive substring match against the full tracker URL
 	if len(filters.Trackers) > 0 {
 		if !trackerMatches(t.Tracker, filters.Trackers) {
 			return false
@@ -229,7 +244,7 @@ func anyStringInList(items, list []string) bool {
 
 func trackerMatches(trackerURL string, patterns []string) bool {
 	for _, pattern := range patterns {
-		// Simple substring match against the tracker URL hostname
+		// Case-insensitive substring match against the full tracker URL
 		if strings.Contains(strings.ToLower(trackerURL), strings.ToLower(pattern)) {
 			return true
 		}

@@ -118,11 +118,14 @@ func (c *Client) do(method, path string, body io.Reader, contentType string) (*h
 
 // doWithRetry is like do but retries up to c.retry additional times on
 // transient failures: network errors and HTTP 5xx status codes.
-// Non-retryable errors (4xx, request creation failures) are returned immediately.
+// A single HTTP 403 (expired/missing SID, e.g. after a qBittorrent restart)
+// triggers one re-login before retrying; any other client error (4xx) is
+// returned immediately since retrying won't help.
 // bodyStr is the pre-encoded form body (empty for GET requests); it is
 // accepted as a string so a fresh io.Reader can be created on each retry.
 func (c *Client) doWithRetry(method, path, bodyStr, contentType string) (*http.Response, error) {
 	var lastErr error
+	reLoggedIn := false
 
 	for attempt := 0; attempt <= c.retry; attempt++ {
 		if attempt > 0 {
@@ -137,6 +140,20 @@ func (c *Client) doWithRetry(method, path, bodyStr, contentType string) (*http.R
 		resp, err := c.do(method, path, body, contentType)
 		if err != nil {
 			lastErr = err
+			continue
+		}
+
+		// qBittorrent returns 403 when the SID cookie is missing or stale
+		// (e.g. after a qBittorrent restart invalidates the session). Re-login
+		// once and retry with the fresh session instead of failing permanently.
+		if resp.StatusCode == http.StatusForbidden && !c.bypassAuth && !reLoggedIn {
+			resp.Body.Close()
+			reLoggedIn = true
+			c.sid = ""
+			if err := c.Login(); err != nil {
+				return nil, fmt.Errorf("re-login after HTTP 403: %w", err)
+			}
+			lastErr = fmt.Errorf("session expired (HTTP 403)")
 			continue
 		}
 
