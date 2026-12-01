@@ -1,5 +1,7 @@
 services:
   seedprune:
+    # Published image (recommended):
+    # image: ghcr.io/cookog/seedprune:latest
     build: .
     container_name: seedprune
     restart: unless-stopped

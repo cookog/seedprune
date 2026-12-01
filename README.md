@@ -9,31 +9,50 @@ or any combination — all expressed in a simple YAML config.
 
 ## Quick Start
 
-### 1. Create your config
+### 1. Install
+
+**Docker image (recommended):**
+
+```bash
+docker pull ghcr.io/cookog/seedprune:latest
+```
+
+**go install** (Go ≥ 1.24):
+
+```bash
+go install github.com/cookog/seedprune/cmd/seedprune@latest
+```
+
+**From source** (development):
+
+```bash
+go build -o seedprune ./cmd/seedprune
+```
+
+### 2. Create your config
 
 ```bash
 cp config.example.yml config.yml
 # Edit config.yml — set qBittorrent URL/credentials, define your rules
 ```
 
-### 2. Run directly (Go)
+### 3. Run
 
 ```bash
-go run ./cmd/seedprune --config config.yml
+seedprune --config config.yml
 # Dry run first to see what would happen:
-go run ./cmd/seedprune --config config.yml --dry-run
+seedprune --config config.yml --dry-run
 ```
 
-### 3. Run via Docker
+### 4. Docker
 
 ```bash
-docker build -t seedprune .
 docker run --rm \
   -v "$PWD/config.yml:/config/config.yml:ro" \
-  seedprune --config /config/config.yml
+  ghcr.io/cookog/seedprune:latest
 ```
 
-### 4. Docker Compose
+### 5. Docker Compose
 
 ```yaml
 services:
@@ -189,6 +208,7 @@ Each rule has:
 
 | Flag | Default | Description |
 |---|---|---|
+| `--version` | `false` | Print version information and exit |
 | `--config` | `$SEEDPRUNE_CONFIG` or `config.yml` | Path to YAML config file |
 | `--dry-run` | from config | Log actions without performing them |
 | `--view` | `false` | Print the parsed configuration (with defaults applied) and exit |
@@ -204,21 +224,33 @@ Each rule has:
 │   ├── engine/                 # Rule evaluation, conditions, disk-space
 │   ├── notify/                 # Discord, Gotify, webhook notifiers
 │   ├── qbittorrent/            # QBittorrent API client and types
-│   └── scheduler/              # Run loop (once or daemon)
+│   ├── scheduler/              # Run loop (once or daemon)
+│   └── version/                # Build version (--version flag)
 ├── Dockerfile
 ├── docker-compose.yml
 ├── config.example.yml
 ├── go.mod
+├── LICENSE
 └── README.md
 ```
 
-## Building
+## Building from Source
 
 ```bash
 go mod tidy
 go build -o seedprune ./cmd/seedprune
+
+# Or the container (dev image — releases are published to GHCR automatically)
+docker build -t seedprune .
 ```
+
+## Releases
+
+Releases use semantic versioning (`vX.Y.Z`). Pushing a tag builds and tests
+the code, publishes a Docker image to [GHCR](https://ghcr.io/cookog/seedprune)
+(tagged `vX.Y.Z`, `X.Y.Z`, and `latest`), and creates a GitHub release. The
+version is stamped into the binary — check it with `seedprune --version`.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE)

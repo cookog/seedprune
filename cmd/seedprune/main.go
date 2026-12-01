@@ -11,6 +11,7 @@ import (
 	"github.com/cookog/seedprune/internal/notify"
 	"github.com/cookog/seedprune/internal/qbittorrent"
 	"github.com/cookog/seedprune/internal/scheduler"
+	"github.com/cookog/seedprune/internal/version"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,7 +21,13 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "Preview what would be removed without actually doing it")
 	view := flag.Bool("view", false, "Print the parsed configuration (with defaults applied) and exit")
 	testNotify := flag.Bool("test-notify", false, "Send a test message to all configured notifiers and exit")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.String())
+		return
+	}
 
 	logger := log.New(os.Stdout, "[seedprune] ", log.LstdFlags|log.Lmsgprefix)
 

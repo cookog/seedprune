@@ -27,6 +27,9 @@ jobs:
       - name: Test
         run: go test -race -coverprofile=coverage.out ./...
 
+      - name: Build Docker image (sanity)
+        run: docker build --build-arg VERSION=ci-test -t seedprune:ci .
+
       - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v4
