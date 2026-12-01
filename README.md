@@ -124,16 +124,103 @@ required fields like `qbit.password` are then rejected by validation.
 | `schedule` | `run_on_start` | Run immediately on startup |
 | `defaults` | `delete_data` | Whether to delete torrent data files |
 | `defaults` | `dry_run` | Log actions without performing them |
-| `notifications` | `discord` / `gotify` / `webhook` | Notification channels |
+| `notifications` | `discord` / `gotify` / `webhook` | Notification channels (all optional) |
+
+### Notifications
+
+Configure any combination of the three channels — seedprune sends the run summary to
+each one. Test your setup with `seedprune --config config.yml --test-notify`.
+
+```yaml
+notifications:
+  discord:
+    webhook_url: "https://discord.com/api/webhooks/YOUR_WEBHOOK"
+  gotify:
+    url: "https://gotify.example.com"
+    token: "${GOTIFY_TOKEN}"        # env var substitution works here too
+  webhook:
+    url: "https://my-hooks.example.com/seedprune"
+    headers:                        # optional
+      Authorization: "Bearer my-token"
+```
 
 ### Rule Structure
 
 Each rule has:
 
-- **`filters`** — Narrow scope by category, tracker (URL substring, case-insensitive), status, tags (with `excluded_*` variants)
-- **`condition`** — Recursive AND/OR/NOT tree of field comparisons or `disk_space` check
-- **`strategy`** — Ordering for disk-space-triggered removals (8 strategies)
-- **`action`** — `remove`, `pause`, `tag`, or `notify_only`
+| Field | Required | Description |
+|---|---|---|
+| `name` | yes | Rule name — shown in logs and notifications |
+| `description` | no | Free-form note describing what the rule does |
+| `enabled` | no | `true`/`false` toggle (default `true`) — disable a rule without deleting it |
+| `filters` | no | Narrow which torrents the rule applies to (see [Filters](#filters)) |
+| `condition` | no | Recursive AND/OR/NOT tree of field comparisons or a `disk_space` check (see [Conditions](#conditions)) |
+| `strategy` | no | Removal ordering — **only for disk-space rules** (see [Removal Strategies](#removal-strategies)) |
+| `action` | yes | What to do: `remove`, `pause`, `tag`, or `notify_only` (see [Actions](#actions)) |
+
+`filters` and `condition` are optional — if both are omitted the rule matches every
+torrent, which is what you want for a global disk-space rule.
+
+### Filters
+
+All optional; omit a key to not filter on it. Each comes in a plain and an
+`excluded_*` variant.
+
+| Key | Meaning |
+|---|---|
+| `categories` | Category names |
+| `trackers` | Tracker URL substrings (case-insensitive) |
+| `status` | Torrent states (`uploading`, `pausedUP`, `stalledUP`, …) |
+| `tags` | Tag names |
+
+### Conditions
+
+A `condition` is a recursive tree; each node sets exactly one of `all`, `any`, `not`,
+or a leaf:
+
+- **`all`** — AND, every child must be true
+- **`any`** — OR, at least one child must be true
+- **`not`** — negates its child
+- **leaf** — `{ field, op, value }` or `{ disk_space: {…} }` (see [Disk-Space Condition](#disk-space-condition))
+
+### Removal Strategies
+
+Used only by rules whose condition includes a `disk_space` check — they order which
+torrents are removed first once the disk threshold is crossed. **Default: `remove_largest`.**
+
+| Strategy | Removes first |
+|---|---|
+| `remove_largest` | biggest torrents |
+| `remove_smallest` | smallest torrents |
+| `remove_oldest` | longest-added torrents |
+| `remove_newest` | most recently added torrents |
+| `remove_lowest_ratio` | worst share ratio |
+| `remove_highest_ratio` | best share ratio |
+| `remove_slowest` | slowest average upload speed |
+| `remove_fastest` | fastest average upload speed |
+
+### Disk-Space Condition
+
+A `disk_space` leaf triggers the rule (and its `strategy`) when the checked path's free
+space drops below a threshold. `path` is required; set either or both thresholds — the
+condition triggers if **either** one is crossed.
+
+```yaml
+condition:
+  disk_space:
+    path: "/downloads"        # path to check (required)
+    min_free_gb: 50            # trigger if less than 50 GiB free
+    min_free_percent: 10.0     # trigger if less than 10% of the disk is free
+```
+
+### Actions
+
+| `type` | Extra fields | Effect |
+|---|---|---|
+| `remove` | `delete_data: true` (optional) | Remove the torrent; also delete its data files if set — a per-action override of `defaults.delete_data` |
+| `pause` | — | Pause the torrent |
+| `tag` | `tag_with: "name"` (required) | Assign a tag |
+| `notify_only` | — | Send a notification, take no other action |
 
 ### Available Fields
 
@@ -202,6 +289,21 @@ Each rule has:
   action:
     type: remove
     delete_data: true
+```
+
+### Tag for Manual Review
+
+```yaml
+- name: "flag-need-review"
+  filters:
+    categories: ["movies"]
+  condition:
+    field: num_leechs
+    op: lt
+    value: 1
+  action:
+    type: tag
+    tag_with: "review"
 ```
 
 ## CLI Flags
